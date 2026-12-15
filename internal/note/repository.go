@@ -4,28 +4,30 @@ import (
 	"context"
 	"sort"
 	"sync"
+
+	"github.com/google/uuid"
 )
 
 // Repository defines the persistence seam owned by the note domain.
-// Any database adapter (Postgres, SQLite, in-memory fake) can satisfy this small
-// interface without modifying business logic or HTTP handlers.
+// Swap MemoryRepository for a PostgreSQL adapter (e.g., pgx/sqlc or GORM)
+// without editing a single line of Service or Handler.
 type Repository interface {
 	Create(ctx context.Context, n Note) error
-	GetByID(ctx context.Context, id string) (Note, error)
+	GetByID(ctx context.Context, id uuid.UUID) (Note, error)
 	List(ctx context.Context) ([]Note, error)
-	Delete(ctx context.Context, id string) error
+	Delete(ctx context.Context, id uuid.UUID) error
 }
 
 // MemoryRepository is a thread-safe in-memory adapter for Repository.
 type MemoryRepository struct {
 	mu    sync.RWMutex
-	items map[string]Note
+	items map[uuid.UUID]Note
 }
 
-// NewMemoryRepository returns an initialized in-memory note store.
+// NewMemoryRepository returns an initialized in-memory store.
 func NewMemoryRepository() *MemoryRepository {
 	return &MemoryRepository{
-		items: make(map[string]Note),
+		items: make(map[uuid.UUID]Note),
 	}
 }
 
@@ -40,7 +42,7 @@ func (r *MemoryRepository) Create(ctx context.Context, n Note) error {
 	return nil
 }
 
-func (r *MemoryRepository) GetByID(ctx context.Context, id string) (Note, error) {
+func (r *MemoryRepository) GetByID(ctx context.Context, id uuid.UUID) (Note, error) {
 	if err := ctx.Err(); err != nil {
 		return Note{}, err
 	}
@@ -67,14 +69,14 @@ func (r *MemoryRepository) List(ctx context.Context) ([]Note, error) {
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].CreatedAt.Equal(out[j].CreatedAt) {
-			return out[i].ID < out[j].ID
+			return out[i].ID.String() < out[j].ID.String()
 		}
 		return out[i].CreatedAt.Before(out[j].CreatedAt)
 	})
 	return out, nil
 }
 
-func (r *MemoryRepository) Delete(ctx context.Context, id string) error {
+func (r *MemoryRepository) Delete(ctx context.Context, id uuid.UUID) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}

@@ -1,0 +1,67 @@
+package note
+
+import (
+	"context"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"go.uber.org/zap"
+)
+
+// Service owns note business rules and orchestrates persistence.
+// Notice: ZERO Echo or net/http imports — completely transport-agnostic.
+type Service struct {
+	repo Repository
+	log  *zap.Logger
+	now  func() time.Time
+}
+
+// NewService explicitly injects dependencies (no package-level globals).
+func NewService(repo Repository, log *zap.Logger) *Service {
+	if log == nil {
+		log = zap.NewNop()
+	}
+	return &Service{
+		repo: repo,
+		log:  log,
+		now:  func() time.Time { return time.Now().UTC() },
+	}
+}
+
+func (s *Service) Create(ctx context.Context, input CreateInput) (Note, error) {
+	title := strings.TrimSpace(input.Title)
+	if len(title) == 0 || len(title) > 120 {
+		return Note{}, ErrInvalidTitle
+	}
+
+	n := Note{
+		ID:        uuid.New(),
+		Title:     title,
+		Body:      strings.TrimSpace(input.Body),
+		CreatedAt: s.now(),
+	}
+
+	if err := s.repo.Create(ctx, n); err != nil {
+		return Note{}, err
+	}
+
+	s.log.Info("note created", zap.String("note_id", n.ID.String()))
+	return n, nil
+}
+
+func (s *Service) Get(ctx context.Context, id uuid.UUID) (Note, error) {
+	return s.repo.GetByID(ctx, id)
+}
+
+func (s *Service) List(ctx context.Context) ([]Note, error) {
+	return s.repo.List(ctx)
+}
+
+func (s *Service) Delete(ctx context.Context, id uuid.UUID) error {
+	if err := s.repo.Delete(ctx, id); err != nil {
+		return err
+	}
+	s.log.Info("note deleted", zap.String("note_id", id.String()))
+	return nil
+}

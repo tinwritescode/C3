@@ -1,4 +1,4 @@
-.PHONY: test vet fmt lint run-example
+.PHONY: test vet fmt lint run tidy
 
 test:
 	go test -race -v ./...
@@ -12,5 +12,8 @@ fmt:
 lint:
 	golangci-lint run ./...
 
-run-example:
-	go run ./examples/notes-api/cmd/server
+tidy:
+	go mod tidy
+
+run:
+	go run ./cmd/api

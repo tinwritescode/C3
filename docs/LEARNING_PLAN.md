@@ -1,58 +1,57 @@
-# Learning Plan: Building a Production-Grade Go Web Framework (C3)
+# Learning Plan: Building Production Go Web Backends (C3)
 
-This 6-phase plan walks you from Go's `net/http` fundamentals to a clean, well-tested web framework and layered API application. Each phase maps directly to code inside this repository so you can read, delete, and re-implement each piece yourself.
+This 6-phase plan teaches you how to build clean, scalable Go web services using **battle-tested Go libraries** (Echo, Zap, Validator, Env, Testify, Postgres/sqlc) while mastering **Separation of Concerns (SoC)**, **Layer Separation**, and **DRY**.
 
 ---
 
-## Phase 1: Master `net/http` Primitives First (Days 1–2)
-**Goal:** Understand what Go already gives you before wrapping anything.
+## Phase 1: Project Layout, Typed Config & Structured Logging (Days 1–2)
+**Goal:** Stop scattering `os.Getenv` and `fmt.Println` across your codebase.
 
-- Study `http.Handler`, `http.HandlerFunc`, `http.Request`, `http.ResponseWriter`, and `context.Context`.
-- Learn why `http.Server` defaults have **no timeouts** (Slowloris vulnerability) and how `context.WithTimeout` + `signal.NotifyContext` enable graceful shutdown.
-- **Read in C3:** `server.go`, `options.go`.
-- **Exercise:** Write a tiny `net/http` server with graceful shutdown and test it with `net.Listen("tcp", "127.0.0.1:0")` + `context.WithCancel`.
+- Learn standard Go project layout: `cmd/<app>/main.go` (Composition Root) vs. `internal/` (compiler-enforced encapsulation).
+- Use `caarlos0/env/v11` + `joho/godotenv` to load strongly-typed configuration once at startup.
+- Configure `go.uber.org/zap` with dev vs. production presets and inject `*zap.Logger` explicitly (no global logger).
+- **Study in C3:** `internal/config/config.go`, `internal/platform/logger/logger.go`, `cmd/api/main.go`.
+- **Exercise:** Add a `LOG_LEVEL` env field to `config.Config` and pass it into `logger.New`.
 
-## Phase 2: Design a Decoupled Router in `internal/` (Days 3–5)
-**Goal:** Practice SoC by isolating path matching from HTTP concerns.
+## Phase 2: Echo v4 Server Setup, Built-in Middleware & Graceful Shutdown (Days 3–4)
+**Goal:** Wire cross-cutting concerns once using Echo's well-maintained middleware stack.
 
-- Learn trie / radix-tree routing: static segments vs. `:param` vs. `*wildcard`, precedence rules, and `404 Not Found` vs. `405 Method Not Allowed` (`Allow` header).
-- Use Go generics (`Router[H any]`) so the router has zero dependency on the framework package.
-- Put it under `internal/router/` so external consumers cannot depend on internal tree nodes.
-- **Read in C3:** `internal/router/router.go`, `internal/router/router_test.go`.
-- **Exercise:** Add support for regex constraints or route-conflict diagnostics, and write table-driven tests covering every branch.
+- Learn why Echo v4 (`func(echo.Context) error`) promotes cleaner error handling than raw `http.HandlerFunc`.
+- Wire Echo's built-in `RequestID`, `RequestLoggerWithConfig` (bridged to Zap), `Recover`, `BodyLimit`, `CORS`, and `ContextTimeout`.
+- Configure `http.Server` timeouts and graceful shutdown via `signal.NotifyContext` + `srv.Shutdown(ctx)`.
+- **Study in C3:** `internal/platform/httpserver/server.go`, `internal/platform/httpserver/server_test.go`.
+- **Exercise:** Add Echo's built-in `middleware.RateLimiter` to `httpserver.New` and write a test verifying HTTP `429 Too Many Requests`.
 
-## Phase 3: Build the Core Pipeline — `Context`, Errors, Codec & Groups (Days 6–8)
-**Goal:** Eliminate handler boilerplate (DRY) without hiding `net/http`.
+## Phase 3: DRY Request Binding, Validation & Centralized Error Handling (Days 5–6)
+**Goal:** Eliminate repeated boilerplate in every HTTP handler.
 
-- Design `HandlerFunc func(*Context) error` so handlers return errors instead of formatting JSON errors repeatedly.
-- Create a single `ErrorHandler` (`errors.go`) that preserves safe `4xx` messages while logging and masking internal `5xx` causes.
-- Centralize request decoding (`MaxBytesReader`, `DisallowUnknownFields`, trailing-token check, `Validatable`) behind a `Codec` interface (`codec.go`).
-- Add `Group` (`group.go`) for shared prefixes and scoped middleware.
-- **Read in C3:** `app.go`, `context.go`, `handler.go`, `errors.go`, `codec.go`, `group.go`, `app_test.go`.
-- **Exercise:** Implement a custom `XMLCodec` or custom `ErrorHandler` via `c3.WithCodec` / `c3.WithErrorHandler` without modifying any core file.
+- Integrate `go-playground/validator/v10` as `echo.Validator` with JSON tag field names.
+- Use a single generic helper `httpserver.BindAndValidate[T](c)` so every handler validates inputs in one line.
+- Build ONE centralized `echo.HTTPErrorHandler` that handles validation errors (`422`), Echo/API errors (`4xx`), and safely masks unexpected `5xx` errors while logging them with Zap.
+- **Study in C3:** `internal/platform/validator/validator.go`, `internal/platform/httpserver/bind.go`, `internal/platform/httpserver/error_handler.go`.
+- **Exercise:** Add a custom validation rule (e.g., `notblank` rejecting whitespace-only strings) in `internal/platform/validator/validator.go`.
 
-## Phase 4: Composable Middleware for Cross-Cutting Concerns (Days 9–10)
-**Goal:** Keep transport handlers laser-focused by moving cross-cutting logic into composable wrappers.
+## Phase 4: Vertical Slices & Strict Layer Separation (Days 7–9)
+**Goal:** Keep business logic 100% independent of Echo, HTTP, and database drivers.
 
-- Understand onion execution order: `Chain(final, m1, m2)` runs `m1 -> m2 -> final -> m2 -> m1`.
-- Learn why `context.WithValue` must use unexported struct keys (`type requestIDKey struct{}`).
-- Wrap `http.ResponseWriter` (with `Unwrap()` for `http.ResponseController`) to capture response status codes accurately for logging.
-- **Read in C3:** `middleware/*.go`, `middleware/middleware_test.go`.
-- **Exercise:** Add a `BearerAuth(validator)` or in-memory `RateLimit(rps)` middleware in `middleware/` and test it with `httptest`.
+- Structure each feature in `internal/<feature>/` with four clear roles:
+  1. `model.go` — Pure domain structs & sentinel errors
+  2. `repository.go` — Consumer-owned persistence interface + adapter
+  3. `service.go` — Business rules, `google/uuid`, structured logging (**zero HTTP imports**)
+  4. `handler.go` — Thin Echo transport adapter mapping DTOs & domain errors
+- **Study in C3:** `internal/note/`.
+- **Exercise:** Add a second vertical slice `internal/user/` (Create/Get/List) wired into `cmd/api/main.go` under `/api/v1/users`.
 
-## Phase 5: Build a Layered Application on Top of Your Framework (Days 11–13)
-**Goal:** Practice real-world Layer Separation (`Transport -> Domain -> Persistence`).
+## Phase 5: Real Database Persistence (`pgx` + `sqlc` + `goose`) (Days 10–12)
+**Goal:** Prove your Layer Separation seam works in production.
 
-- Keep `model.go` and `service.go` 100% free of `net/http` and `c3` imports.
-- Define small persistence interfaces (`Repository`) at the domain seam; inject concrete adapters in `cmd/server/main.go`.
-- Test domain rules without HTTP (`service_test.go`) and test HTTP transport end-to-end with `httptest` (`handler_test.go`).
-- **Read in C3:** `examples/notes-api/`.
-- **Exercise:** Implement a `PostgresRepository` or `SQLiteRepository` adapter satisfying `note.Repository` and swap it in `cmd/server/main.go` — notice that `service.go` and `handler.go` need **zero** edits.
+- Add PostgreSQL using `github.com/jackc/pgx/v5/pgxpool`, migrations via `pressly/goose/v3`, and type-safe SQL queries via `sqlc` (or `gorm.io/gorm`).
+- Implement `PostgresRepository` satisfying `note.Repository`.
+- Swap `note.NewMemoryRepository()` for `note.NewPostgresRepository(pool)` in `cmd/api/main.go` — verify `service.go` and `handler.go` require **zero edits**.
 
-## Phase 6: Hardening, Benchmarking & Tooling (Days 14+)
-**Goal:** Make your codebase maintainable at scale.
+## Phase 6: Testing with `testify`, Linting & Observability (Days 13–14+)
+**Goal:** Ship with confidence in GoLand and CI.
 
-- Run `go test -race -cover ./...` and `go vet ./...`.
-- Write router benchmarks (`BenchmarkRouterMatch`) with `go test -bench=. -benchmem ./internal/router` and inspect allocations (`allocs/op`).
-- Set up `golangci-lint` (`.golangci.yml`) and GoLand inspections.
-- **Exercise:** Reduce heap allocations in `internal/router` by pooling `params` slices or using a compact radix tree, while keeping `router_test.go` green without changing `c3`'s public API!
+- Unit-test pure domain logic without HTTP (`service_test.go`) and test HTTP endpoints end-to-end with `httptest` + `testify/require` (`handler_test.go`).
+- Run `go test -race -cover ./...` and `golangci-lint run ./...` (configured in `.golangci.yml` for GoLand).
+- Next production upgrades: JWT auth middleware (`echo-jwt/v4`), OpenAPI docs (`swaggo/echo-swagger` or `oapi-codegen`), and OpenTelemetry (`otelecho`).
