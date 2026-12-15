@@ -7,6 +7,8 @@ import (
 
 	"github.com/google/uuid"
 	"go.uber.org/zap"
+
+	"github.com/tinwritescode/C3/internal/platform/pagination"
 )
 
 // Service owns note business rules and orchestrates persistence.
@@ -56,9 +58,31 @@ func (s *Service) Get(ctx context.Context, id uuid.UUID) (Note, error) {
 	return s.repo.GetByID(ctx, id)
 }
 
-// List returns all persisted notes.
-func (s *Service) List(ctx context.Context) ([]Note, error) {
-	return s.repo.List(ctx)
+// List returns a cursor-paginated page of notes using the N+1 keyset strategy
+// (no COUNT(*), O(1) index seek, zero drift when new notes arrive).
+func (s *Service) List(ctx context.Context, limit int, rawCursor string) (pagination.CursorPage[Note], error) {
+	clamped := pagination.ClampLimit(limit)
+
+	var after *pagination.Cursor
+	if rawCursor != "" {
+		decoded, err := pagination.DecodeCursor(rawCursor)
+		if err != nil {
+			return pagination.CursorPage[Note]{}, err
+		}
+		after = &decoded
+	}
+
+	rows, err := s.repo.List(ctx, ListQuery{
+		FetchLimit: clamped + 1,
+		After:      after,
+	})
+	if err != nil {
+		return pagination.CursorPage[Note]{}, err
+	}
+
+	return pagination.NewCursorPage(rows, clamped, func(n Note) string {
+		return pagination.EncodeCursor(n.CreatedAt, n.ID)
+	}), nil
 }
 
 // Delete removes a note by its UUID.

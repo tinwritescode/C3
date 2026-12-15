@@ -17,6 +17,7 @@ import (
 	"github.com/tinwritescode/C3/internal/note"
 	"github.com/tinwritescode/C3/internal/platform/auth"
 	"github.com/tinwritescode/C3/internal/platform/httpserver"
+	"github.com/tinwritescode/C3/internal/platform/pagination"
 )
 
 func newTestServer(t *testing.T) (*httpserver.Server, string) {
@@ -118,4 +119,48 @@ func TestNotesHTTPCRUDAndOpenAPISpec(t *testing.T) {
 	missingRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(missingRec, missingReq)
 	require.Equal(t, http.StatusNotFound, missingRec.Code)
+
+	// 8. Cursor pagination: create 3 notes, fetch page 1 (limit=2) then page 2 via next_cursor.
+	for _, title := range []string{"First", "Second", "Third"} {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/notes",
+			bytes.NewBufferString(`{"title":"`+title+`"}`))
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		req.Header.Set(echo.HeaderAuthorization, authHeader)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		require.Equal(t, http.StatusCreated, rec.Code)
+	}
+
+	page1Req := httptest.NewRequest(http.MethodGet, "/api/v1/notes?limit=2", nil)
+	page1Req.Header.Set(echo.HeaderAuthorization, authHeader)
+	page1Rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(page1Rec, page1Req)
+	require.Equal(t, http.StatusOK, page1Rec.Code)
+
+	var page1 pagination.CursorPage[note.Note]
+	require.NoError(t, json.Unmarshal(page1Rec.Body.Bytes(), &page1))
+	require.Len(t, page1.Items, 2)
+	assert.True(t, page1.HasMore)
+	assert.Equal(t, 2, page1.Limit)
+	require.NotEmpty(t, page1.NextCursor)
+
+	page2Req := httptest.NewRequest(http.MethodGet, "/api/v1/notes?limit=2&cursor="+page1.NextCursor, nil)
+	page2Req.Header.Set(echo.HeaderAuthorization, authHeader)
+	page2Rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(page2Rec, page2Req)
+	require.Equal(t, http.StatusOK, page2Rec.Code)
+
+	var page2 pagination.CursorPage[note.Note]
+	require.NoError(t, json.Unmarshal(page2Rec.Body.Bytes(), &page2))
+	require.Len(t, page2.Items, 1)
+	assert.False(t, page2.HasMore)
+	assert.Empty(t, page2.NextCursor)
+	assert.NotEqual(t, page1.Items[1].ID, page2.Items[0].ID)
+
+	// 9. Invalid cursor -> 400 Problem Details
+	badCurReq := httptest.NewRequest(http.MethodGet, "/api/v1/notes?cursor=not-valid-base64!!!", nil)
+	badCurReq.Header.Set(echo.HeaderAuthorization, authHeader)
+	badCurRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(badCurRec, badCurReq)
+	require.Equal(t, http.StatusBadRequest, badCurRec.Code)
 }

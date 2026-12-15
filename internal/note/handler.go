@@ -10,6 +10,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/tinwritescode/C3/internal/platform/httpserver"
+	"github.com/tinwritescode/C3/internal/platform/pagination"
 )
 
 // Handler is the thin Huma v2 / Echo transport adapter for the note domain.
@@ -41,8 +42,8 @@ func (h *Handler) RegisterRoutes(api huma.API) {
 		OperationID: "list-notes",
 		Method:      http.MethodGet,
 		Path:        "",
-		Summary:     "List notes",
-		Description: "Returns all notes ordered by creation time.",
+		Summary:     "List notes (cursor paginated)",
+		Description: "Returns a cursor-paginated page of notes ordered by creation time. Pass next_cursor as ?cursor=... to fetch the next page.",
 		Tags:        []string{"Notes"},
 	}, h.list)
 
@@ -87,10 +88,13 @@ type noteOutput struct {
 	Body Note
 }
 
+type listNotesInput struct {
+	Limit  int    `query:"limit" default:"20" minimum:"1" maximum:"100" doc:"Maximum number of notes to return per page (1-100)"`
+	Cursor string `query:"cursor" doc:"Opaque next_cursor token returned by the previous page"`
+}
+
 type listNotesOutput struct {
-	Body struct {
-		Items []Note `json:"items" doc:"List of notes"`
-	}
+	Body pagination.CursorPage[Note]
 }
 
 type noteIDInput struct {
@@ -108,14 +112,12 @@ func (h *Handler) create(ctx context.Context, input *createNoteInput) (*noteOutp
 	return &noteOutput{Body: created}, nil
 }
 
-func (h *Handler) list(ctx context.Context, _ *struct{}) (*listNotesOutput, error) {
-	notes, err := h.service.List(ctx)
+func (h *Handler) list(ctx context.Context, input *listNotesInput) (*listNotesOutput, error) {
+	page, err := h.service.List(ctx, input.Limit, input.Cursor)
 	if err != nil {
 		return nil, h.mapDomainError(err)
 	}
-	resp := &listNotesOutput{}
-	resp.Body.Items = notes
-	return resp, nil
+	return &listNotesOutput{Body: page}, nil
 }
 
 func (h *Handler) get(ctx context.Context, input *noteIDInput) (*noteOutput, error) {
@@ -151,6 +153,8 @@ func (h *Handler) mapDomainError(err error) error {
 		return huma.Error404NotFound(err.Error())
 	case errors.Is(err, ErrInvalidTitle):
 		return huma.Error422UnprocessableEntity(err.Error())
+	case errors.Is(err, pagination.ErrInvalidCursor):
+		return huma.Error400BadRequest(err.Error())
 	default:
 		return httpserver.InternalError(h.log, err)
 	}

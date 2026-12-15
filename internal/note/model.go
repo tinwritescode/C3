@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/tinwritescode/C3/internal/platform/pagination"
 )
 
 // Domain sentinel errors — transport-agnostic so HTTP, gRPC, or CLI adapters
@@ -34,4 +36,11 @@ type Note struct {
 type CreateInput struct {
 	Title string
 	Body  string
+}
+
+// ListQuery specifies keyset pagination parameters passed to Repository.List.
+// FetchLimit is typically limit+1 so Service can determine has_more without COUNT(*).
+type ListQuery struct {
+	FetchLimit int
+	After      *pagination.Cursor
 }

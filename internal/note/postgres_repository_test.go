@@ -56,11 +56,25 @@ func TestPostgresRepositoryIntegration(t *testing.T) {
 	assert.Equal(t, created.ID, got.ID)
 	assert.Equal(t, "PostgreSQL Integration", got.Title)
 
-	all, err := svc.List(ctx)
+	created2, err := svc.Create(ctx, note.CreateInput{
+		Title: "PostgreSQL Cursor Page 2",
+		Body:  "Keyset pagination verified with sqlc",
+	})
 	require.NoError(t, err)
-	assert.NotEmpty(t, all)
+
+	page1, err := svc.List(ctx, 1, "")
+	require.NoError(t, err)
+	require.Len(t, page1.Items, 1)
+	assert.True(t, page1.HasMore)
+	require.NotEmpty(t, page1.NextCursor)
+
+	page2, err := svc.List(ctx, 1, page1.NextCursor)
+	require.NoError(t, err)
+	require.Len(t, page2.Items, 1)
+	assert.NotEqual(t, page1.Items[0].ID, page2.Items[0].ID)
 
 	require.NoError(t, svc.Delete(ctx, created.ID))
+	require.NoError(t, svc.Delete(ctx, created2.ID))
 
 	_, err = svc.Get(ctx, created.ID)
 	require.ErrorIs(t, err, note.ErrNotFound)

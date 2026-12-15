@@ -14,7 +14,7 @@ import (
 type Repository interface {
 	Create(ctx context.Context, n Note) error
 	GetByID(ctx context.Context, id uuid.UUID) (Note, error)
-	List(ctx context.Context) ([]Note, error)
+	List(ctx context.Context, query ListQuery) ([]Note, error)
 	Delete(ctx context.Context, id uuid.UUID) error
 }
 
@@ -58,25 +58,37 @@ func (r *MemoryRepository) GetByID(ctx context.Context, id uuid.UUID) (Note, err
 	return n, nil
 }
 
-// List returns all notes ordered by creation time.
-func (r *MemoryRepository) List(ctx context.Context) ([]Note, error) {
+// List returns notes ordered by (created_at, id) matching the keyset cursor and fetch limit.
+func (r *MemoryRepository) List(ctx context.Context, query ListQuery) ([]Note, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
-	out := make([]Note, 0, len(r.items))
+	all := make([]Note, 0, len(r.items))
 	for _, n := range r.items {
-		out = append(out, n)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].CreatedAt.Equal(out[j].CreatedAt) {
-			return out[i].ID.String() < out[j].ID.String()
+		if query.After != nil {
+			if n.CreatedAt.Before(query.After.CreatedAt) {
+				continue
+			}
+			if n.CreatedAt.Equal(query.After.CreatedAt) && n.ID.String() <= query.After.ID.String() {
+				continue
+			}
 		}
-		return out[i].CreatedAt.Before(out[j].CreatedAt)
+		all = append(all, n)
+	}
+	sort.Slice(all, func(i, j int) bool {
+		if all[i].CreatedAt.Equal(all[j].CreatedAt) {
+			return all[i].ID.String() < all[j].ID.String()
+		}
+		return all[i].CreatedAt.Before(all[j].CreatedAt)
 	})
-	return out, nil
+
+	if query.FetchLimit > 0 && len(all) > query.FetchLimit {
+		all = all[:query.FetchLimit]
+	}
+	return all, nil
 }
 
 // Delete removes a note by UUID or returns ErrNotFound.

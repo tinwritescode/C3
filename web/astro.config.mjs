@@ -86,6 +86,7 @@ export default defineConfig({
         {
           label: 'Engineering Guides',
           items: [
+            { label: 'API Response & Pagination', slug: 'guides/api-response-standards' },
             { label: 'Best Practices & GoLand', slug: 'guides/best-practices' },
             { label: 'Safe Schema Migrations', slug: 'guides/safe-migrations' },
             { label: 'API Reference (Scalar)', link: scalarDocsUrl, attrs: { target: '_blank', rel: 'noopener noreferrer' } },

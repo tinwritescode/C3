@@ -57,9 +57,26 @@ func (r *PostgresRepository) GetByID(ctx context.Context, id uuid.UUID) (Note, e
 	return toDomainNote(row), nil
 }
 
-// List returns all notes ordered chronologically by creation time.
-func (r *PostgresRepository) List(ctx context.Context) ([]Note, error) {
-	rows, err := r.queries.ListNotes(ctx)
+// List returns a keyset-paginated slice of notes ordered chronologically by (created_at, id).
+func (r *PostgresRepository) List(ctx context.Context, query ListQuery) ([]Note, error) {
+	fetchLimit := int32(query.FetchLimit)
+	if fetchLimit <= 0 {
+		fetchLimit = 21
+	}
+
+	var (
+		rows []notesql.Note
+		err  error
+	)
+	if query.After == nil {
+		rows, err = r.queries.ListNotesFirstPage(ctx, fetchLimit)
+	} else {
+		rows, err = r.queries.ListNotesAfterCursor(ctx, notesql.ListNotesAfterCursorParams{
+			CursorCreatedAt: query.After.CreatedAt,
+			CursorID:        query.After.ID,
+			PageLimit:       fetchLimit,
+		})
+	}
 	if err != nil {
 		return nil, fmt.Errorf("list notes: %w", err)
 	}

@@ -34,9 +34,11 @@ func TestServiceLifecycle(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, created.ID, got.ID)
 
-	items, err := svc.List(ctx)
+	page, err := svc.List(ctx, 20, "")
 	require.NoError(t, err)
-	require.Len(t, items, 1)
+	require.Len(t, page.Items, 1)
+	assert.False(t, page.HasMore)
+	assert.Empty(t, page.NextCursor)
 
 	require.NoError(t, svc.Delete(ctx, created.ID))
 

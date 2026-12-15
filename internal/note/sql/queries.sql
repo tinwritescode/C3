@@ -7,10 +7,18 @@ SELECT id, title, body, created_at
 FROM notes
 WHERE id = $1;
 
--- name: ListNotes :many
+-- name: ListNotesFirstPage :many
 SELECT id, title, body, created_at
 FROM notes
-ORDER BY created_at ASC, id ASC;
+ORDER BY created_at ASC, id ASC
+LIMIT sqlc.arg(page_limit);
+
+-- name: ListNotesAfterCursor :many
+SELECT id, title, body, created_at
+FROM notes
+WHERE (created_at, id) > (sqlc.arg(cursor_created_at)::timestamptz, sqlc.arg(cursor_id)::uuid)
+ORDER BY created_at ASC, id ASC
+LIMIT sqlc.arg(page_limit);
 
 -- name: DeleteNote :execrows
 DELETE FROM notes

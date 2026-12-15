@@ -65,14 +65,54 @@ func (q *Queries) GetNoteByID(ctx context.Context, id uuid.UUID) (Note, error) {
 	return i, err
 }
 
-const listNotes = `-- name: ListNotes :many
+const listNotesAfterCursor = `-- name: ListNotesAfterCursor :many
+SELECT id, title, body, created_at
+FROM notes
+WHERE (created_at, id) > ($1::timestamptz, $2::uuid)
+ORDER BY created_at ASC, id ASC
+LIMIT $3
+`
+
+type ListNotesAfterCursorParams struct {
+	CursorCreatedAt time.Time
+	CursorID        uuid.UUID
+	PageLimit       int32
+}
+
+func (q *Queries) ListNotesAfterCursor(ctx context.Context, arg ListNotesAfterCursorParams) ([]Note, error) {
+	rows, err := q.db.Query(ctx, listNotesAfterCursor, arg.CursorCreatedAt, arg.CursorID, arg.PageLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Note{}
+	for rows.Next() {
+		var i Note
+		if err := rows.Scan(
+			&i.ID,
+			&i.Title,
+			&i.Body,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listNotesFirstPage = `-- name: ListNotesFirstPage :many
 SELECT id, title, body, created_at
 FROM notes
 ORDER BY created_at ASC, id ASC
+LIMIT $1
 `
 
-func (q *Queries) ListNotes(ctx context.Context) ([]Note, error) {
-	rows, err := q.db.Query(ctx, listNotes)
+func (q *Queries) ListNotesFirstPage(ctx context.Context, pageLimit int32) ([]Note, error) {
+	rows, err := q.db.Query(ctx, listNotesFirstPage, pageLimit)
 	if err != nil {
 		return nil, err
 	}
