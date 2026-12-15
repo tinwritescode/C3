@@ -1,20 +1,6 @@
-/* Clean docs.page-inspired minimal palette & crisp reading rhythm */
+/* Native Cross-Document View Transitions & layout polish (colors owned by starlight-theme-rose-pine) */
 @view-transition {
   navigation: auto;
-}
-
-:root {
-  --sl-color-accent-low: #0b2d3c;
-  --sl-color-accent: #00add8;
-  --sl-color-accent-high: #a6e9f9;
-  --sl-font: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif;
-  --sl-font-mono: ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace;
-}
-
-:root[data-theme='light'] {
-  --sl-color-accent-low: #e0f5fb;
-  --sl-color-accent: #007d9c;
-  --sl-color-accent-high: #083b4c;
 }
 
 /* Keep header & sidebar rock-steady while smoothly cross-fading main content */
