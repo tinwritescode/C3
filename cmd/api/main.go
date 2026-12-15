@@ -2,7 +2,7 @@
 //
 // Composition Root Rule (SoC): main() ONLY loads typed config, initializes
 // shared infrastructure (zap logger, PostgreSQL pool + startup auto-migrations,
-// Echo v4 + Huma v2 server), wires concrete feature slices
+// JWT token manager, Echo v4 + Huma v2 server), wires concrete feature slices
 // (PostgresRepository -> Service -> Handler), and manages graceful shutdown.
 // No business logic or SQL queries belong here.
 package main
@@ -16,6 +16,7 @@ import (
 
 	"github.com/tinwritescode/C3/internal/config"
 	"github.com/tinwritescode/C3/internal/note"
+	"github.com/tinwritescode/C3/internal/platform/auth"
 	"github.com/tinwritescode/C3/internal/platform/database"
 	"github.com/tinwritescode/C3/internal/platform/httpserver"
 	"github.com/tinwritescode/C3/internal/platform/logger"
@@ -59,14 +60,22 @@ func run() error {
 		}
 	}
 
-	// 3. Build Echo v4 + Huma v2 (OpenAPI 3.1 + Scalar UI) HTTP server.
-	srv := httpserver.New(cfg, log)
+	// 3. Initialize JWT TokenManager (golang-jwt/jwt/v5 + echo-jwt/v4).
+	tokenManager, err := auth.NewTokenManager(cfg.JWTSecret, cfg.JWTIssuer, cfg.JWTTTL)
+	if err != nil {
+		return err
+	}
 
-	// 4. Wire vertical feature slice: PostgresRepository -> Service -> Handler.
+	// 4. Build Echo v4 + Huma v2 (OpenAPI 3.1 + Scalar UI + BearerAuth) server.
+	srv := httpserver.New(cfg, log)
+	auth.RegisterRoutes(srv.API(), tokenManager, cfg)
+
+	// 5. Wire protected vertical feature slice: PostgresRepository (sqlc) -> Service -> Handler.
+	protectedAPI := auth.RequireBearerAuth(srv.API(), tokenManager)
 	noteRepo := note.NewPostgresRepository(pool)
 	noteService := note.NewService(noteRepo, log.Named("note"))
 	noteHandler := note.NewHandler(noteService, log.Named("note.http"))
-	noteHandler.RegisterRoutes(srv.API())
+	noteHandler.RegisterRoutes(protectedAPI)
 
 	return srv.Run(ctx)
 }

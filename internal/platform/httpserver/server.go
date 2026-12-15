@@ -15,6 +15,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/tinwritescode/C3/internal/config"
+	"github.com/tinwritescode/C3/internal/platform/auth"
 )
 
 // Server owns the configured Echo v4 engine, Huma v2 OpenAPI 3.1 API, and
@@ -99,13 +100,21 @@ func New(cfg config.Config, log *zap.Logger) *Server {
 
 	// OpenAPI 3.1 + modern Scalar docs UI (replaces legacy Swagger UI).
 	humaCfg := huma.DefaultConfig("C3 API", "1.0.0")
-	humaCfg.Info.Description = "Clean, idiomatic Go web architecture built with Echo v4, Huma v2 (OpenAPI 3.1 + Scalar), and Uber Zap."
+	humaCfg.Info.Description = "Clean, idiomatic Go web architecture built with Echo v4, Huma v2 (OpenAPI 3.1 + Scalar), echo-jwt/v4, pgx/v5 + sqlc, and Uber Zap. Call POST /api/v1/auth/token to obtain a JWT and paste it into Scalar's bearerAuth box."
 	humaCfg.OpenAPIPath = "/openapi"
 	humaCfg.DocsPath = "/docs"
 	humaCfg.DocsRenderer = huma.DocsRendererScalar
 	humaCfg.DocsRendererConfig = map[string]any{
 		"theme":    "kepler",
 		"darkMode": true,
+	}
+	humaCfg.Components.SecuritySchemes = map[string]*huma.SecurityScheme{
+		auth.BearerSchemeName: {
+			Type:         "http",
+			Scheme:       "bearer",
+			BearerFormat: "JWT",
+			Description:  "JWT issued by POST /api/v1/auth/token. Paste only the raw token in Scalar.",
+		},
 	}
 
 	api := humaecho.NewV4(e, humaCfg)
@@ -184,7 +193,7 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 		return err
 	case <-ctx.Done():
 		s.log.Info("http server shutting down")
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), s.cfg.ShutdownTimeout)
+		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.cfg.ShutdownTimeout)
 		defer cancel()
 
 		if err := srv.Shutdown(shutdownCtx); err != nil {

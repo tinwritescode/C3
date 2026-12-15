@@ -3,6 +3,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"time"
 
@@ -10,7 +11,11 @@ import (
 	"github.com/joho/godotenv"
 )
 
-// Config holds all runtime settings for the HTTP service and PostgreSQL pool.
+// DefaultJWTSecret is a local-development fallback secret.
+// Production startup rejects this value so weak defaults never reach prod.
+const DefaultJWTSecret = "dev-only-change-me-in-production-32bytes"
+
+// Config holds all runtime settings for the HTTP service, JWT auth, and PostgreSQL pool.
 type Config struct {
 	AppEnv           string        `env:"APP_ENV" envDefault:"development"`
 	Addr             string        `env:"ADDR" envDefault:":8080"`
@@ -21,6 +26,13 @@ type Config struct {
 	IdleTimeout      time.Duration `env:"IDLE_TIMEOUT" envDefault:"60s"`
 	RequestTimeout   time.Duration `env:"REQUEST_TIMEOUT" envDefault:"15s"`
 	ShutdownTimeout  time.Duration `env:"SHUTDOWN_TIMEOUT" envDefault:"10s"`
+
+	// JWT authentication settings (echo-jwt/v4 + golang-jwt/jwt/v5).
+	JWTSecret        string        `env:"JWT_SECRET" envDefault:"dev-only-change-me-in-production-32bytes"`
+	JWTIssuer        string        `env:"JWT_ISSUER" envDefault:"c3-api"`
+	JWTTTL           time.Duration `env:"JWT_TTL" envDefault:"1h"`
+	AuthDemoUsername string        `env:"AUTH_DEMO_USERNAME" envDefault:"demo"`
+	AuthDemoPassword string        `env:"AUTH_DEMO_PASSWORD" envDefault:"demo1234"`
 
 	// PostgreSQL & startup migration settings.
 	DatabaseURL       string        `env:"DATABASE_URL" envDefault:"postgres://postgres:postgres@localhost:5432/c3?sslmode=disable"`
@@ -41,6 +53,9 @@ func Load() (Config, error) {
 	cfg, err := env.ParseAs[Config]()
 	if err != nil {
 		return Config{}, fmt.Errorf("parse config from env: %w", err)
+	}
+	if cfg.IsProduction() && (cfg.JWTSecret == "" || cfg.JWTSecret == DefaultJWTSecret) {
+		return Config{}, errors.New("JWT_SECRET must be set to a strong secret in production")
 	}
 	return cfg, nil
 }

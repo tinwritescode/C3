@@ -1,6 +1,6 @@
-# C3 — Production-Ready Go Web Architecture (Echo v4, Huma v2, Scalar, PostgreSQL & Safe Migrations)
+# C3 — Production-Ready Go Web Architecture (Echo v4, Huma v2, Scalar, JWT, sqlc, PostgreSQL & CI)
 
-**C3** is a clean, idiomatic Go web foundation demonstrating **Separation of Concerns (SoC)**, **Layer Separation**, **DRY**, and **Zero-Downtime Database Migrations** — built on **well-maintained, battle-tested Go libraries** instead of reinventing the wheel.
+**C3** is a clean, idiomatic Go web foundation demonstrating **Separation of Concerns (SoC)**, **Layer Separation**, **DRY**, **Type-Safe SQL (`sqlc`)**, **JWT BearerAuth on Scalar**, **Zero-Downtime Database Migrations**, and **Automated CI** — built on **well-maintained, battle-tested Go libraries** instead of reinventing the wheel.
 
 ## Rule #0: Don't Reinvent the Wheel
 
@@ -8,10 +8,11 @@
 |---|---|---|
 | **Web Framework & Middleware** | [`labstack/echo/v4`](https://github.com/labstack/echo) | Fast router, battle-tested `RequestID`, `Recover`, `CORS`, `BodyLimit`, `ContextTimeout`, `RequestLogger`, 100% `net/http` compatible |
 | **OpenAPI 3.1, Validation & Modern Docs UI** | [`danielgtaylor/huma/v2`](https://huma.rocks) + [**Scalar**](https://scalar.com) | Single source of truth: Go struct tags generate **OpenAPI 3.1** (`/openapi.json`, `/openapi.yaml`), runtime validation, RFC 9457 Problem Details errors, and a modern **Scalar** interactive docs page at `/docs` (no Swagger UI) |
-| **PostgreSQL Driver & Pool** | [`jackc/pgx/v5`](https://github.com/jackc/pgx) (`pgxpool`) | High-performance native PostgreSQL driver and connection pool |
+| **JWT Authentication** | [`labstack/echo-jwt/v4`](https://github.com/labstack/echo-jwt) + [`golang-jwt/jwt/v5`](https://github.com/golang-jwt/jwt) | Industry-standard HS256 JWT validation integrated with OpenAPI 3.1 `bearerAuth` so protected routes can be tested directly in Scalar `/docs` |
+| **PostgreSQL Driver & Type-Safe SQL** | [`jackc/pgx/v5`](https://github.com/jackc/pgx) + [`sqlc`](https://sqlc.dev) | Compiles SQL queries in `internal/note/sql/queries.sql` against `migrations/` into type-safe Go code (`internal/note/notesql/`) — zero manual `rows.Scan` boilerplate |
 | **Auto Startup Migrations** | [`pressly/goose/v3`](https://github.com/pressly/goose) (`embed.FS` + Postgres advisory lock) | Embedded SQL migrations run automatically on server boot — safe across multi-replica rolling deployments |
 | **Structured Logging** | [`go.uber.org/zap`](https://github.com/uber-go/zap) | High-performance structured JSON/console logging with dev/prod presets |
-| **Configuration** | [`caarlos0/env/v11`](https://github.com/caarlos0/env) + [`joho/godotenv`](https://github.com/joho/godotenv) | Type-safe struct parsing from environment variables with defaults |
+| **Configuration** | [`caarlos0/env/v11`](https://github.com/caarlos0/env) + [`joho/godotenv`](https://github.com/joho/godotenv) | Type-safe struct parsing from environment variables (with production guard rejecting default `JWT_SECRET`) |
 | **UUIDs** | [`google/uuid`](https://github.com/google/uuid) | RFC-compliant UUID generation & parsing |
 | **Test Assertions** | [`stretchr/testify`](https://github.com/stretchr/testify) | Concise, readable `require`/`assert` checks |
 
@@ -19,31 +20,36 @@
 
 ```text
 C3/
+├── .github/workflows/ci.yml         # CI: gofmt, go vet, golangci-lint v2, sqlc vet/diff, Safe-Drop guard, go test -race + Postgres 16
 ├── docker-compose.yml               # Local dev services: PostgreSQL 16 (+ optional Adminer via --profile tools)
+├── sqlc.yaml                        # Compiles migrations/ + internal/note/sql/queries.sql -> internal/note/notesql/
 ├── migrations/
 │   ├── embed.go                     # //go:embed *.sql into the binary for automatic startup migrations
 │   ├── 00001_create_notes.sql       # Initial notes table + index
 │   └── DEPRECATED.md                # Registry & two-phase Deprecate-before-Drop policy
 ├── cmd/
 │   └── api/
-│       └── main.go                  # Composition Root ONLY: config -> zap -> Postgres -> auto-migrate -> Echo+Huma -> slices
+│       └── main.go                  # Composition Root ONLY: config -> zap -> Postgres -> auto-migrate -> JWT -> Echo+Huma -> slices
 ├── internal/
-│   ├── config/                      # Typed env config (caarlos0/env + godotenv)
+│   ├── config/                      # Typed env config (caarlos0/env + godotenv + prod JWT secret guard)
 │   ├── platform/
 │   │   ├── logger/                  # Uber Zap factory (dev vs prod)
+│   │   ├── auth/                    # golang-jwt/jwt/v5 + echo-jwt/v4 + RequireBearerAuth (DRY OpenAPI 3.1 security + middleware)
 │   │   ├── database/
 │   │   │   ├── postgres.go          # pgxpool + goose/v3 auto-migrator with Postgres advisory lock
 │   │   │   └── migration_guard.go   # Automated test guard blocking unsafe DROP TABLE / DROP COLUMN
-│   │   └── httpserver/              # Echo v4 + Huma v2 (OpenAPI 3.1 + Scalar UI at /docs) + Zap logs
+│   │   └── httpserver/              # Echo v4 + Huma v2 (OpenAPI 3.1 + Scalar UI + bearerAuth at /docs) + Zap logs
 │   └── note/                        # Vertical Feature Slice (strict Layer Separation)
-│       ├── model.go                 # Pure domain entity & sentinel errors (zero HTTP/DB imports)
+│       ├── sql/queries.sql          # Raw PostgreSQL queries compiled by sqlc
+│       ├── notesql/                 # sqlc-generated type-safe pgx/v5 code (DO NOT EDIT)
+│       ├── model.go                 # Pure domain entity & sentinel errors (zero HTTP/DB/auth imports)
 │       ├── repository.go            # Consumer-owned Repository interface + MemoryRepository (unit tests)
-│       ├── postgres_repository.go   # PostgreSQL adapter via pgx/v5 (zero changes to Service or Handler)
-│       ├── service.go               # Business logic with google/uuid & zap (zero HTTP imports)
+│       ├── postgres_repository.go   # Thin PostgreSQL adapter wrapping notesql.Queries
+│       ├── service.go               # Business logic with google/uuid & zap (zero HTTP/SQL imports)
 │       └── handler.go               # Thin Huma v2 typed operations (validation + OpenAPI 3.1 + Scalar)
 └── docs/
     ├── LEARNING_PLAN.md             # 6-phase roadmap to master Go web architecture
-    └── BEST_PRACTICES.md            # Bad Practice vs Best Practice (Libraries, Safe Migrations, SoC, DRY, GoLand)
+    └── BEST_PRACTICES.md            # Bad Practice vs Best Practice (Libraries, sqlc, JWT, Safe Migrations, SoC, DRY, GoLand)
 ```
 
 ## Safe Schema Removal Rule (Zero-Downtime Deploys)
@@ -56,7 +62,7 @@ C3/
    -- safe-drop: deprecated-in=<earlier-version> confirmed-unused-in-all-envs
    DROP TABLE IF EXISTS legacy_table;
    ```
-3. **Automated Guard:** `go test ./...` runs `database.ValidateMigrations(migrations.FS)` and automatically **fails CI/tests** if any `-- +goose Up` migration attempts an unapproved `DROP TABLE` or `DROP COLUMN`.
+3. **Automated Guard:** `go test ./...` and `.github/workflows/ci.yml` run `database.ValidateMigrations(migrations.FS)` and automatically **fail CI/tests** if any `-- +goose Up` migration attempts an unapproved `DROP TABLE` or `DROP COLUMN`.
 
 ## Quick Start
 
@@ -73,22 +79,25 @@ make up            # Starts PostgreSQL 16 (or: make db-tools to also start Admin
 make run
 ```
 
-Open the modern **Scalar** interactive OpenAPI 3.1 docs page:
-- **Scalar Docs UI:** http://localhost:8080/docs
-- **OpenAPI 3.1 Spec:** http://localhost:8080/openapi.json (and `/openapi.yaml`)
+### 3. Test JWT Auth directly inside Scalar `/docs`
 
-### 3. Run unit tests & PostgreSQL integration tests
+1. Open **Scalar Docs UI** at http://localhost:8080/docs (OpenAPI 3.1 spec at `/openapi.json` and `/openapi.yaml`).
+2. Run **`POST /api/v1/auth/token`** with the pre-filled dev example (`demo` / `demo1234`) to receive an `access_token`.
+3. Paste `access_token` into Scalar's **`bearerAuth`** Authentication box.
+4. Test **`GET /api/v1/auth/me`** and all protected **`/api/v1/notes`** endpoints directly from Scalar!
+
+### 4. Regenerate SQL code & run checks locally
 
 ```bash
-# Unit tests + OpenAPI/Scalar tests + Migration Safe-Drop Guard
-go test -race -v ./...
+make sqlc-gen      # Regenerate internal/note/notesql after changing migrations/ or queries.sql
+make ci            # Runs go vet, golangci-lint, sqlc vet/diff, and go test -race
 
-# Include real PostgreSQL integration test
+# Include real PostgreSQL integration test (same as GitHub Actions CI)
 TEST_DATABASE_URL="postgres://postgres:postgres@localhost:5432/c3?sslmode=disable" go test -race -v ./...
 ```
 
 ## Further Reading
 
-- [docs/BEST_PRACTICES.md](docs/BEST_PRACTICES.md) — Don't-Reinvent-the-Wheel, Safe Schema Evolution, SoC, Layer Separation, DRY, and GoLand.
+- [docs/BEST_PRACTICES.md](docs/BEST_PRACTICES.md) — Don't-Reinvent-the-Wheel, `sqlc`, JWT + Scalar, Safe Schema Evolution, SoC, Layer Separation, DRY, and GoLand.
 - [docs/LEARNING_PLAN.md](docs/LEARNING_PLAN.md) — 6-phase step-by-step plan to master production Go backend engineering.
 - [migrations/DEPRECATED.md](migrations/DEPRECATED.md) — Two-phase Deprecate-before-Drop workflow and registry.

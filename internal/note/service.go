@@ -29,6 +29,7 @@ func NewService(repo Repository, log *zap.Logger) *Service {
 	}
 }
 
+// Create validates input, assigns a UUID, and persists a new note.
 func (s *Service) Create(ctx context.Context, input CreateInput) (Note, error) {
 	title := strings.TrimSpace(input.Title)
 	if len(title) == 0 || len(title) > 120 {
@@ -50,14 +51,17 @@ func (s *Service) Create(ctx context.Context, input CreateInput) (Note, error) {
 	return n, nil
 }
 
+// Get fetches a note by its UUID.
 func (s *Service) Get(ctx context.Context, id uuid.UUID) (Note, error) {
 	return s.repo.GetByID(ctx, id)
 }
 
+// List returns all persisted notes.
 func (s *Service) List(ctx context.Context) ([]Note, error) {
 	return s.repo.List(ctx)
 }
 
+// Delete removes a note by its UUID.
 func (s *Service) Delete(ctx context.Context, id uuid.UUID) error {
 	if err := s.repo.Delete(ctx, id); err != nil {
 		return err

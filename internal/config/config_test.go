@@ -15,6 +15,9 @@ func TestLoadFromEnv(t *testing.T) {
 	t.Setenv("ADDR", ":9090")
 	t.Setenv("CORS_ALLOW_ORIGINS", "https://a.example.com,https://b.example.com")
 	t.Setenv("REQUEST_TIMEOUT", "7s")
+	t.Setenv("JWT_SECRET", "super-secret-production-signing-key-32b")
+	t.Setenv("JWT_ISSUER", "c3-prod")
+	t.Setenv("JWT_TTL", "30m")
 	t.Setenv("DATABASE_URL", "postgres://user:pass@db:5432/app?sslmode=disable")
 	t.Setenv("DB_AUTO_MIGRATE", "false")
 
@@ -26,7 +29,19 @@ func TestLoadFromEnv(t *testing.T) {
 	assert.Equal(t, []string{"https://a.example.com", "https://b.example.com"}, cfg.CORSAllowOrigins)
 	assert.Equal(t, 7*time.Second, cfg.RequestTimeout)
 	assert.Equal(t, "1M", cfg.BodyLimit)
+	assert.Equal(t, "super-secret-production-signing-key-32b", cfg.JWTSecret)
+	assert.Equal(t, "c3-prod", cfg.JWTIssuer)
+	assert.Equal(t, 30*time.Minute, cfg.JWTTTL)
 	assert.Equal(t, "postgres://user:pass@db:5432/app?sslmode=disable", cfg.DatabaseURL)
 	assert.False(t, cfg.DBAutoMigrate)
 	assert.Equal(t, int32(20), cfg.DBMaxConns)
+}
+
+func TestLoadRejectsDefaultJWTSecretInProduction(t *testing.T) {
+	t.Setenv("APP_ENV", "production")
+	t.Setenv("JWT_SECRET", config.DefaultJWTSecret)
+
+	_, err := config.Load()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "JWT_SECRET")
 }

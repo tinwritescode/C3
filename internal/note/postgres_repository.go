@@ -8,85 +8,86 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/tinwritescode/C3/internal/note/notesql"
 )
 
 // Compile-time check ensuring PostgresRepository satisfies the domain Repository seam.
 var _ Repository = (*PostgresRepository)(nil)
 
-// PostgresRepository is the PostgreSQL persistence adapter using pgx/v5.
-// Because Service depends only on the Repository interface, swapping from
-// MemoryRepository to PostgresRepository requires zero edits to Service or Handler.
+// PostgresRepository is the PostgreSQL persistence adapter powered by sqlc + pgx/v5.
+// SQL queries live in internal/note/sql/queries.sql and are compiled into type-safe
+// Go methods in internal/note/notesql — zero hand-written rows.Scan boilerplate.
+// Because Service depends only on the Repository interface, sqlc types never leak
+// into the domain layer.
 type PostgresRepository struct {
-	pool *pgxpool.Pool
+	queries *notesql.Queries
 }
 
 // NewPostgresRepository constructs a PostgreSQL-backed note repository.
 func NewPostgresRepository(pool *pgxpool.Pool) *PostgresRepository {
-	return &PostgresRepository{pool: pool}
+	return &PostgresRepository{
+		queries: notesql.New(pool),
+	}
 }
 
+// Create inserts a new note row into PostgreSQL.
 func (r *PostgresRepository) Create(ctx context.Context, n Note) error {
-	const query = `
-		INSERT INTO notes (id, title, body, created_at)
-		VALUES ($1, $2, $3, $4)
-	`
-	if _, err := r.pool.Exec(ctx, query, n.ID, n.Title, n.Body, n.CreatedAt); err != nil {
+	err := r.queries.CreateNote(ctx, notesql.CreateNoteParams{
+		ID:        n.ID,
+		Title:     n.Title,
+		Body:      n.Body,
+		CreatedAt: n.CreatedAt,
+	})
+	if err != nil {
 		return fmt.Errorf("insert note: %w", err)
 	}
 	return nil
 }
 
+// GetByID fetches a single note by UUID, returning ErrNotFound when absent.
 func (r *PostgresRepository) GetByID(ctx context.Context, id uuid.UUID) (Note, error) {
-	const query = `
-		SELECT id, title, body, created_at
-		FROM notes
-		WHERE id = $1
-	`
-	var n Note
-	err := r.pool.QueryRow(ctx, query, id).Scan(&n.ID, &n.Title, &n.Body, &n.CreatedAt)
+	row, err := r.queries.GetNoteByID(ctx, id)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return Note{}, ErrNotFound
 		}
 		return Note{}, fmt.Errorf("select note %s: %w", id, err)
 	}
-	return n, nil
+	return toDomainNote(row), nil
 }
 
+// List returns all notes ordered chronologically by creation time.
 func (r *PostgresRepository) List(ctx context.Context) ([]Note, error) {
-	const query = `
-		SELECT id, title, body, created_at
-		FROM notes
-		ORDER BY created_at ASC, id ASC
-	`
-	rows, err := r.pool.Query(ctx, query)
+	rows, err := r.queries.ListNotes(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list notes: %w", err)
 	}
-	defer rows.Close()
 
-	notes := make([]Note, 0)
-	for rows.Next() {
-		var n Note
-		if err := rows.Scan(&n.ID, &n.Title, &n.Body, &n.CreatedAt); err != nil {
-			return nil, fmt.Errorf("scan note: %w", err)
-		}
-		notes = append(notes, n)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate notes: %w", err)
+	notes := make([]Note, 0, len(rows))
+	for _, row := range rows {
+		notes = append(notes, toDomainNote(row))
 	}
 	return notes, nil
 }
 
+// Delete removes a note by UUID, returning ErrNotFound if no row was affected.
 func (r *PostgresRepository) Delete(ctx context.Context, id uuid.UUID) error {
-	const query = `DELETE FROM notes WHERE id = $1`
-	tag, err := r.pool.Exec(ctx, query, id)
+	affected, err := r.queries.DeleteNote(ctx, id)
 	if err != nil {
 		return fmt.Errorf("delete note %s: %w", id, err)
 	}
-	if tag.RowsAffected() == 0 {
+	if affected == 0 {
 		return ErrNotFound
 	}
 	return nil
+}
+
+func toDomainNote(row notesql.Note) Note {
+	return Note{
+		ID:        row.ID,
+		Title:     row.Title,
+		Body:      row.Body,
+		CreatedAt: row.CreatedAt,
+	}
 }

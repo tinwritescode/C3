@@ -1,4 +1,4 @@
-.PHONY: up down db-tools test vet fmt lint run tidy
+.PHONY: up down db-tools sqlc-gen sqlc-check test vet fmt lint ci run tidy
 
 up:
 	docker compose up -d
@@ -8,6 +8,13 @@ down:
 
 db-tools:
 	docker compose --profile tools up -d
+
+sqlc-gen:
+	sqlc generate
+
+sqlc-check:
+	sqlc vet
+	sqlc diff
 
 test:
 	go test -race -v ./...
@@ -20,6 +27,8 @@ fmt:
 
 lint:
 	golangci-lint run ./...
+
+ci: vet lint sqlc-check test
 
 tidy:
 	go mod tidy

@@ -1,10 +1,11 @@
 // Package note implements a vertical feature slice demonstrating strict
 // Layer Separation on top of battle-tested Go libraries:
 //
-//	handler.go     (Transport layer: Echo v4 + go-playground/validator)
-//	service.go     (Domain layer: business rules + google/uuid + zap, zero HTTP imports)
-//	repository.go  (Persistence seam + swappable adapter)
-//	model.go       (Pure domain entities and domain errors)
+//	handler.go             (Transport layer: Huma v2 + Echo v4, OpenAPI 3.1 + BearerAuth)
+//	service.go             (Domain layer: business rules + google/uuid + zap, zero HTTP imports)
+//	repository.go          (Persistence seam + in-memory adapter for fast unit tests)
+//	postgres_repository.go (PostgreSQL adapter backed by sqlc + pgx/v5)
+//	model.go               (Pure domain entities and domain errors)
 package note
 
 import (

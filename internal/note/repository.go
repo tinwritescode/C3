@@ -31,6 +31,7 @@ func NewMemoryRepository() *MemoryRepository {
 	}
 }
 
+// Create stores a note in memory.
 func (r *MemoryRepository) Create(ctx context.Context, n Note) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -42,6 +43,7 @@ func (r *MemoryRepository) Create(ctx context.Context, n Note) error {
 	return nil
 }
 
+// GetByID returns a note by UUID or ErrNotFound.
 func (r *MemoryRepository) GetByID(ctx context.Context, id uuid.UUID) (Note, error) {
 	if err := ctx.Err(); err != nil {
 		return Note{}, err
@@ -56,6 +58,7 @@ func (r *MemoryRepository) GetByID(ctx context.Context, id uuid.UUID) (Note, err
 	return n, nil
 }
 
+// List returns all notes ordered by creation time.
 func (r *MemoryRepository) List(ctx context.Context) ([]Note, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -76,6 +79,7 @@ func (r *MemoryRepository) List(ctx context.Context) ([]Note, error) {
 	return out, nil
 }
 
+// Delete removes a note by UUID or returns ErrNotFound.
 func (r *MemoryRepository) Delete(ctx context.Context, id uuid.UUID) error {
 	if err := ctx.Err(); err != nil {
 		return err
