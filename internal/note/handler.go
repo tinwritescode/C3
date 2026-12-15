@@ -3,7 +3,10 @@ package note
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
+	"strconv"
+	"strings"
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/google/uuid"
@@ -70,8 +73,8 @@ func (h *Handler) RegisterRoutes(api huma.API) {
 		OperationID: "update-note",
 		Method:      http.MethodPatch,
 		Path:        "/{id}",
-		Summary:     "Update a note (optimistic locking)",
-		Description: "Updates a note only when `version` matches the current stored version; returns 409 Conflict on concurrent modification.",
+		Summary:     "Update a note (RFC 9110 ETag / If-Match optimistic locking)",
+		Description: "Updates a note conditionally. Send the strong ETag from GET/POST in the RFC 9110 `If-Match` header (returns 412 Precondition Failed on stale ETag) or pass `version` in the body (returns 409 Conflict on stale version).",
 		Tags:        []string{"Notes"},
 	}, h.update)
 
@@ -95,15 +98,17 @@ type createNoteInput struct {
 }
 
 type updateNoteInput struct {
-	ID   string `path:"id" format:"uuid" example:"550e8400-e29b-41d4-a716-446655440000" doc:"Note UUID"`
-	Body struct {
+	ID      string `path:"id" format:"uuid" example:"550e8400-e29b-41d4-a716-446655440000" doc:"Note UUID"`
+	IfMatch string `header:"If-Match" example:"\"1\"" doc:"RFC 9110 strong ETag matching the current resource version (preferred; returns 412 Precondition Failed on mismatch)"`
+	Body    struct {
 		Title   string `json:"title" minLength:"1" maxLength:"120" required:"true" example:"Updated Title" doc:"New title for the note"`
 		Body    string `json:"body,omitempty" maxLength:"5000" example:"Updated body content." doc:"New body content"`
-		Version int32  `json:"version" minimum:"1" required:"true" example:"1" doc:"Expected current version for optimistic concurrency control"`
+		Version int32  `json:"version,omitempty" minimum:"1" example:"1" doc:"Optional fallback version when If-Match header is not sent (returns 409 Conflict on mismatch)"`
 	}
 }
 
 type noteOutput struct {
+	ETag string `header:"ETag" example:"\"1\"" doc:"RFC 9110 strong entity-tag representing the current note version"`
 	Body Note
 }
 
@@ -113,6 +118,7 @@ type listNotesInput struct {
 }
 
 type listNotesOutput struct {
+	Link string `header:"Link" doc:"RFC 8288 Web Linking header with rel=\"next\" when more pages exist"`
 	Body pagination.CursorPage[Note]
 }
 
@@ -128,7 +134,10 @@ func (h *Handler) create(ctx context.Context, input *createNoteInput) (*noteOutp
 	if err != nil {
 		return nil, h.mapDomainError(err)
 	}
-	return &noteOutput{Body: created}, nil
+	return &noteOutput{
+		ETag: formatStrongETag(created.Version),
+		Body: created,
+	}, nil
 }
 
 func (h *Handler) list(ctx context.Context, input *listNotesInput) (*listNotesOutput, error) {
@@ -136,7 +145,14 @@ func (h *Handler) list(ctx context.Context, input *listNotesInput) (*listNotesOu
 	if err != nil {
 		return nil, h.mapDomainError(err)
 	}
-	return &listNotesOutput{Body: page}, nil
+	var linkHeader string
+	if page.HasMore && page.NextCursor != "" {
+		linkHeader = fmt.Sprintf(`</api/v1/notes?limit=%d&cursor=%s>; rel="next"`, page.Limit, page.NextCursor)
+	}
+	return &listNotesOutput{
+		Link: linkHeader,
+		Body: page,
+	}, nil
 }
 
 func (h *Handler) get(ctx context.Context, input *noteIDInput) (*noteOutput, error) {
@@ -149,7 +165,10 @@ func (h *Handler) get(ctx context.Context, input *noteIDInput) (*noteOutput, err
 	if err != nil {
 		return nil, h.mapDomainError(err)
 	}
-	return &noteOutput{Body: n}, nil
+	return &noteOutput{
+		ETag: formatStrongETag(n.Version),
+		Body: n,
+	}, nil
 }
 
 func (h *Handler) update(ctx context.Context, input *updateNoteInput) (*noteOutput, error) {
@@ -158,16 +177,60 @@ func (h *Handler) update(ctx context.Context, input *updateNoteInput) (*noteOutp
 		return nil, huma.Error400BadRequest("id must be a valid UUID")
 	}
 
+	usedIfMatch := strings.TrimSpace(input.IfMatch) != ""
+	expectedVersion := input.Body.Version
+	if usedIfMatch {
+		parsedVersion, parseErr := parseStrongETag(input.IfMatch)
+		if parseErr != nil {
+			return nil, huma.Error412PreconditionFailed(parseErr.Error())
+		}
+		if expectedVersion > 0 && expectedVersion != parsedVersion {
+			return nil, huma.Error400BadRequest("If-Match ETag does not match body version")
+		}
+		expectedVersion = parsedVersion
+	}
+	if expectedVersion < 1 {
+		return nil, huma.Error428PreconditionRequired("If-Match header (or body version) is required for conditional updates")
+	}
+
 	updated, err := h.service.Update(ctx, UpdateInput{
 		ID:      id,
 		Title:   input.Body.Title,
 		Body:    input.Body.Body,
-		Version: input.Body.Version,
+		Version: expectedVersion,
 	})
 	if err != nil {
+		// Per RFC 9110 §13.1.1, a failed If-Match precondition returns 412 Precondition Failed.
+		if usedIfMatch && errors.Is(err, ErrConflict) {
+			return nil, huma.Error412PreconditionFailed("ETag in If-Match no longer matches current resource version")
+		}
 		return nil, h.mapDomainError(err)
 	}
-	return &noteOutput{Body: updated}, nil
+	return &noteOutput{
+		ETag: formatStrongETag(updated.Version),
+		Body: updated,
+	}, nil
+}
+
+func formatStrongETag(version int32) string {
+	return fmt.Sprintf(`"%d"`, version)
+}
+
+// parseStrongETag parses an RFC 9110 §8.8.3 strong entity-tag (`"1"`).
+// Weak ETags (`W/"1"`) are explicitly rejected for If-Match per RFC 9110 §13.1.1.
+func parseStrongETag(raw string) (int32, error) {
+	v := strings.TrimSpace(raw)
+	if strings.HasPrefix(v, "W/") || strings.HasPrefix(v, "w/") {
+		return 0, errors.New("weak ETags are not allowed in If-Match per RFC 9110")
+	}
+	if len(v) < 2 || v[0] != '"' || v[len(v)-1] != '"' {
+		return 0, errors.New(`If-Match must be a quoted strong ETag such as "1"`)
+	}
+	n, err := strconv.ParseInt(v[1:len(v)-1], 10, 32)
+	if err != nil || n < 1 {
+		return 0, errors.New("invalid ETag version in If-Match header")
+	}
+	return int32(n), nil
 }
 
 func (h *Handler) delete(ctx context.Context, input *noteIDInput) (*struct{}, error) {

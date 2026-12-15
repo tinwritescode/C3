@@ -36,7 +36,7 @@ func Middleware(api huma.API, store Store, ttl time.Duration, log *zap.Logger) f
 			return
 		}
 
-		key := strings.TrimSpace(ctx.Header(HeaderName))
+		key := normalizeIdempotencyKey(ctx.Header(HeaderName))
 		if key == "" {
 			next(ctx)
 			return
@@ -135,6 +135,17 @@ func Middleware(api huma.API, store Store, ttl time.Duration, log *zap.Logger) f
 		}
 		completed = true
 	}
+}
+
+// normalizeIdempotencyKey trims whitespace and strips optional RFC 9651
+// Structured Field double quotes (`Idempotency-Key: "uuid"`) per
+// draft-ietf-httpapi-idempotency-key-header while keeping unquoted keys working.
+func normalizeIdempotencyKey(raw string) string {
+	k := strings.TrimSpace(raw)
+	if len(k) >= 2 && k[0] == '"' && k[len(k)-1] == '"' {
+		k = strings.TrimSpace(k[1 : len(k)-1])
+	}
+	return k
 }
 
 func hashRequest(method, path string, body []byte) string {

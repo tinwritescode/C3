@@ -95,12 +95,14 @@ func TestNotesHTTPCRUDAndOpenAPISpec(t *testing.T) {
 	require.NoError(t, json.Unmarshal(createRec.Body.Bytes(), &created))
 	assert.Equal(t, "Architecture", created.Title)
 	assert.Equal(t, int32(1), created.Version)
+	assert.Equal(t, `"1"`, createRec.Header().Get("ETag"))
 
+	// Replay with RFC 9651 quoted Structured Field string (`"note-create-key-1"`)
 	replayReq := httptest.NewRequest(http.MethodPost, "/api/v1/notes",
 		bytes.NewBufferString(`{"title":"Architecture","body":"Echo + Huma + Scalar + JWT + sqlc"}`))
 	replayReq.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 	replayReq.Header.Set(echo.HeaderAuthorization, authHeader)
-	replayReq.Header.Set(idempotency.HeaderName, "note-create-key-1")
+	replayReq.Header.Set(idempotency.HeaderName, `"note-create-key-1"`)
 	replayRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(replayRec, replayReq)
 	require.Equal(t, http.StatusCreated, replayRec.Code)
@@ -110,20 +112,42 @@ func TestNotesHTTPCRUDAndOpenAPISpec(t *testing.T) {
 	require.NoError(t, json.Unmarshal(replayRec.Body.Bytes(), &replayed))
 	assert.Equal(t, created.ID, replayed.ID)
 
-	// 3b. PATCH note with current version=1 -> 200 (version=2), stale version=1 -> 409 Conflict
+	// 3b. PATCH using RFC 9110 If-Match: "1" -> 200 OK with new ETag "2"
 	patchReq := httptest.NewRequest(http.MethodPatch, "/api/v1/notes/"+created.ID.String(),
-		bytes.NewBufferString(`{"title":"Architecture v2","body":"Updated safely","version":1}`))
+		bytes.NewBufferString(`{"title":"Architecture v2","body":"Updated via If-Match"}`))
 	patchReq.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 	patchReq.Header.Set(echo.HeaderAuthorization, authHeader)
+	patchReq.Header.Set("If-Match", `"1"`)
 	patchRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(patchRec, patchReq)
 	require.Equal(t, http.StatusOK, patchRec.Code)
+	assert.Equal(t, `"2"`, patchRec.Header().Get("ETag"))
 
 	var updated note.Note
 	require.NoError(t, json.Unmarshal(patchRec.Body.Bytes(), &updated))
 	assert.Equal(t, int32(2), updated.Version)
 	assert.Equal(t, "Architecture v2", updated.Title)
 
+	// 3c. Stale If-Match: "1" -> RFC 9110 412 Precondition Failed
+	staleIfMatchReq := httptest.NewRequest(http.MethodPatch, "/api/v1/notes/"+created.ID.String(),
+		bytes.NewBufferString(`{"title":"Stale If-Match"}`))
+	staleIfMatchReq.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	staleIfMatchReq.Header.Set(echo.HeaderAuthorization, authHeader)
+	staleIfMatchReq.Header.Set("If-Match", `"1"`)
+	staleIfMatchRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(staleIfMatchRec, staleIfMatchReq)
+	require.Equal(t, http.StatusPreconditionFailed, staleIfMatchRec.Code)
+
+	// 3d. Missing both If-Match and version -> RFC 6585 428 Precondition Required
+	noPrecondReq := httptest.NewRequest(http.MethodPatch, "/api/v1/notes/"+created.ID.String(),
+		bytes.NewBufferString(`{"title":"No Precondition"}`))
+	noPrecondReq.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	noPrecondReq.Header.Set(echo.HeaderAuthorization, authHeader)
+	noPrecondRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(noPrecondRec, noPrecondReq)
+	require.Equal(t, http.StatusPreconditionRequired, noPrecondRec.Code)
+
+	// 3e. Stale body version fallback -> 409 Conflict
 	staleReq := httptest.NewRequest(http.MethodPatch, "/api/v1/notes/"+created.ID.String(),
 		bytes.NewBufferString(`{"title":"Stale overwrite","version":1}`))
 	staleReq.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
@@ -183,6 +207,7 @@ func TestNotesHTTPCRUDAndOpenAPISpec(t *testing.T) {
 	assert.True(t, page1.HasMore)
 	assert.Equal(t, 2, page1.Limit)
 	require.NotEmpty(t, page1.NextCursor)
+	assert.Contains(t, page1Rec.Header().Get("Link"), `rel="next"`)
 
 	page2Req := httptest.NewRequest(http.MethodGet, "/api/v1/notes?limit=2&cursor="+page1.NextCursor, nil)
 	page2Req.Header.Set(echo.HeaderAuthorization, authHeader)

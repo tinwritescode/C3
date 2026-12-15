@@ -56,7 +56,7 @@ Consistent response contracts make your API predictable for frontend engineers, 
     }
     ```
 
-    Pass `next_cursor` back as `?limit=2&cursor=<next_cursor>` until `has_more` is `false` (and `next_cursor` is omitted).
+    Pass `next_cursor` back as `?limit=2&cursor=<next_cursor>` until `has_more` is `false` (and `next_cursor` is omitted). When `has_more` is `true`, C3 also emits the standard **RFC 8288 Web Linking** header: `Link: </api/v1/notes?limit=2&cursor=...>; rel="next"`.
   </TabItem>
 
   <TabItem label="Offset Pagination (Admin Tables Only)">

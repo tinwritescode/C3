@@ -88,9 +88,10 @@ func New(cfg config.Config, log *zap.Logger) *Server {
 	}
 
 	e.Use(echomw.CORSWithConfig(echomw.CORSConfig{
-		AllowOrigins: cfg.CORSAllowOrigins,
-		AllowMethods: []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions},
-		AllowHeaders: []string{echo.HeaderAccept, echo.HeaderAuthorization, echo.HeaderContentType, echo.HeaderXRequestID, "Idempotency-Key"},
+		AllowOrigins:  cfg.CORSAllowOrigins,
+		AllowMethods:  []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions},
+		AllowHeaders:  []string{echo.HeaderAccept, echo.HeaderAuthorization, echo.HeaderContentType, echo.HeaderXRequestID, "Idempotency-Key", "If-Match"},
+		ExposeHeaders: []string{echo.HeaderXRequestID, "ETag", "Link", "Retry-After", "Idempotency-Replayed"},
 	}))
 
 	// General API rate limit (skips health & docs endpoints).

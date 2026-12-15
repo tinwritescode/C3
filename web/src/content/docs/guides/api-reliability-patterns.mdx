@@ -9,7 +9,21 @@ import { Tabs, TabItem, Aside, Steps, Badge } from '@astrojs/starlight/component
 
 Happy-path CRUD is the easy 20% of backend engineering. Production incidents happen in the remaining 80%: flaky mobile networks retrying requests, two users editing the same record simultaneously, bots hammering endpoints, or a database write succeeding while a downstream webhook fails.
 
-This guide catalogs the **10 essential production API edge cases** every engineer adding endpoints to **C3** must account for.
+This guide catalogs the **10 essential production API edge cases** every engineer adding endpoints to **C3** must account for — grounded strictly in **official IETF RFCs and widely adopted open standards**.
+
+## Standards & Maintained Libraries Compliance Matrix
+
+| Concern | Official Open Standard / IETF RFC | Well-Maintained Go Implementation in C3 |
+|---|---|---|
+| **HTTP Errors** | **RFC 9457** (Problem Details, `application/problem+json`) | `danielgtaylor/huma/v2` + `httpserver.NewErrorHandler` |
+| **API Schema & Docs** | **OpenAPI 3.1.0** | `danielgtaylor/huma/v2` + **Scalar UI** (`/docs`) |
+| **Authentication** | **RFC 7519** (JWT) + **RFC 6750** (`Bearer` + `WWW-Authenticate`) | `labstack/echo-jwt/v4` + `golang-jwt/jwt/v5` |
+| **Idempotency** | **`draft-ietf-httpapi-idempotency-key-header`** + **RFC 9651** (`Idempotency-Key`, `409` in-flight, `422` payload mismatch) | `internal/platform/idempotency` backed by `sqlc` + `pgx/v5` |
+| **Optimistic Concurrency** | **RFC 9110 §8.8.3 / §13.1.1** (`ETag` + `If-Match` → `412`) + **RFC 6585** (`428 Precondition Required`) | `PATCH /api/v1/notes/{id}` (`UpdateNoteOptimistic` via `sqlc`) |
+| **Pagination & Linking** | **Google AIP-158** / Stripe Keyset Cursor + **RFC 8288** (`Link: <...>; rel="next"`) | `internal/platform/pagination` + composite B-tree index |
+| **Rate Limiting** | **RFC 9110 §10.2.3** (`429 Too Many Requests` + `Retry-After`) | `labstack/echo/v4/middleware.RateLimiter` + `golang.org/x/time/rate` |
+| **Migrations & SQL** | Expand–Contract (Deprecate-before-Drop) | `pressly/goose/v3` (advisory lock) + `sqlc` + `pgx/v5` |
+| **Structured Logging & Config** | 12-Factor App Env Config + JSON Logging | `go.uber.org/zap` + `caarlos0/env/v11` |
 
 ---
 
@@ -51,17 +65,28 @@ Content-Type: application/json
 ### What Goes Wrong
 User A and User B both open Note #1 at `version = 1`. User A updates the title (`version = 2`). Two seconds later, User B saves their stale form and silently **overwrites User A's changes**.
 
-### The Standard Solution
-Add an integer `version` column (or `ETag` + `If-Match` header) and include the expected version in the `UPDATE` predicate:
+### The Standard Solution (RFC 9110 `ETag` + `If-Match` + RFC 6585 `428`)
+`GET`, `POST`, and `PATCH` return a strong **`ETag: "1"`** header (RFC 9110 §8.8.3). On `PATCH /api/v1/notes/{id}`, send **`If-Match: "1"`** (RFC 9110 §13.1.1):
 
-```sql title="Optimistic concurrency check in SQL"
+```http title="RFC 9110 conditional update with strong ETag"
+PATCH /api/v1/notes/550e8400-e29b-41d4-a716-446655440000 HTTP/1.1
+Authorization: Bearer <jwt>
+If-Match: "1"
+Content-Type: application/json
+
+{"title": "Updated safely", "body": "Version increments to 2"}
+```
+
+```sql title="Optimistic concurrency check in SQL (internal/note/sql/queries.sql)"
 UPDATE notes
 SET title = $1, body = $2, version = version + 1, updated_at = NOW()
 WHERE id = $3 AND version = $4
-RETURNING id, title, body, version, created_at, updated_at;
+RETURNING id, title, body, created_at, version, updated_at;
 ```
 
-If `0 rows` are updated (and the row exists), return **`409 Conflict`** (or **`412 Precondition Failed`** when using `If-Match`) so the client refreshes and resolves the conflict cleanly.
+- Missing `If-Match` (and no body `version`) → **`428 Precondition Required`** (RFC 6585).
+- Stale or weak `If-Match` (`W/"1"`) → **`412 Precondition Failed`** (RFC 9110 §13.1.1).
+- Fallback body `version` mismatch (without `If-Match`) → **`409 Conflict`**.
 
 ---
 
