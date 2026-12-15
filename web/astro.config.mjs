@@ -86,6 +86,8 @@ export default defineConfig({
         {
           label: 'Engineering Guides',
           items: [
+            { label: 'Adding a New API / Service', slug: 'guides/adding-a-new-service' },
+            { label: 'API Reliability & Edge Cases', slug: 'guides/api-reliability-patterns' },
             { label: 'API Response & Pagination', slug: 'guides/api-response-standards' },
             { label: 'Best Practices & GoLand', slug: 'guides/best-practices' },
             { label: 'Safe Schema Migrations', slug: 'guides/safe-migrations' },
