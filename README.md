@@ -47,9 +47,8 @@ C3/
 │       ├── postgres_repository.go   # Thin PostgreSQL adapter wrapping notesql.Queries
 │       ├── service.go               # Business logic with google/uuid & zap (zero HTTP/SQL imports)
 │       └── handler.go               # Thin Huma v2 typed operations (validation + OpenAPI 3.1 + Scalar)
-└── docs/
-    ├── LEARNING_PLAN.md             # 6-phase roadmap to master Go web architecture
-    └── BEST_PRACTICES.md            # Bad Practice vs Best Practice (Libraries, sqlc, JWT, Safe Migrations, SoC, DRY, GoLand)
+├── web/                             # Interactive Astro Starlight docs app (Phases 1-6, Search, Dark/Light UI)
+└── README.md
 ```
 
 ## Safe Schema Removal Rule (Zero-Downtime Deploys)
@@ -86,11 +85,20 @@ make run
 3. Paste `access_token` into Scalar's **`bearerAuth`** Authentication box.
 4. Test **`GET /api/v1/auth/me`** and all protected **`/api/v1/notes`** endpoints directly from Scalar!
 
-### 4. Regenerate SQL code & run checks locally
+### 4. Open the Interactive Docs & Learning Phases App
+
+Instead of reading raw Markdown files, launch the built-in **Astro Starlight** docs frontend (`docs.page`-style sidebar, search, dark/light theme, and interactive Phase 1–6 guides):
+
+```bash
+pnpm --dir web install   # First time only
+make docs                # Opens http://localhost:4321
+```
+
+### 5. Regenerate SQL code & run checks locally
 
 ```bash
 make sqlc-gen      # Regenerate internal/note/notesql after changing migrations/ or queries.sql
-make ci            # Runs go vet, golangci-lint, sqlc vet/diff, and go test -race
+make ci            # Runs go vet, golangci-lint, sqlc vet/diff, go test -race, and docs-build
 
 # Include real PostgreSQL integration test (same as GitHub Actions CI)
 TEST_DATABASE_URL="postgres://postgres:postgres@localhost:5432/c3?sslmode=disable" go test -race -v ./...
@@ -98,6 +106,5 @@ TEST_DATABASE_URL="postgres://postgres:postgres@localhost:5432/c3?sslmode=disabl
 
 ## Further Reading
 
-- [docs/BEST_PRACTICES.md](docs/BEST_PRACTICES.md) — Don't-Reinvent-the-Wheel, `sqlc`, JWT + Scalar, Safe Schema Evolution, SoC, Layer Separation, DRY, and GoLand.
-- [docs/LEARNING_PLAN.md](docs/LEARNING_PLAN.md) — 6-phase step-by-step plan to master production Go backend engineering.
-- [migrations/DEPRECATED.md](migrations/DEPRECATED.md) — Two-phase Deprecate-before-Drop workflow and registry.
+- Run `make docs` (in [`web/`](web/)) for the interactive **Phases 1–6 Learning Roadmap**, **Architecture & SoC**, **Best Practices & GoLand Setup**, and **Safe Schema Migrations** guides.
+- [migrations/DEPRECATED.md](migrations/DEPRECATED.md) — Live two-phase Deprecate-before-Drop registry.

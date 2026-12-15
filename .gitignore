@@ -18,3 +18,9 @@ coverage.html
 
 # OS files
 .DS_Store
+
+# Frontend docs app (Astro Starlight)
+web/node_modules/
+web/dist/
+web/.astro/
+

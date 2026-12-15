@@ -1,0 +1,89 @@
+---
+title: "Phase 2: Echo v4, Middleware & Graceful Shutdown"
+description: Days 3–4 — Wire cross-cutting HTTP concerns once using Echo v4's battle-tested middleware stack and shut down safely on SIGINT/SIGTERM.
+---
+
+import { Steps, Aside, Badge } from '@astrojs/starlight/components';
+
+<Badge text="Days 3–4" variant="tip" /> <Badge text="HTTP Platform" variant="note" />
+
+**Goal:** Configure cross-cutting HTTP concerns (RequestID, Zap request logging, panic recovery, CORS, body limits, timeouts, and graceful shutdown) **once** in `internal/platform/httpserver` so feature handlers stay clean and DRY.
+
+---
+
+## Why Use Echo v4 Instead of Hand-Rolling Middleware?
+
+<Aside type="caution" title="Don't Reinvent Middleware">
+  Writing your own CORS preflight handler, panic stack tracer, or body-size limiter invites subtle security bugs. **Echo v4** provides battle-tested middleware out of the box while remaining 100% compatible with Go's standard `http.Handler` (so `httptest.NewRecorder()` works natively).
+</Aside>
+
+---
+
+## Code Walkthrough in C3
+
+<Steps>
+
+1. **Bridge Echo Middleware to Uber Zap (Single Log Pipeline)**
+
+   In `internal/platform/httpserver/server.go`, both `RequestLoggerWithConfig` and `RecoverWithConfig` emit structured Zap logs instead of Echo's default stdout printer:
+
+   ```go title="internal/platform/httpserver/server.go"
+   e.Use(echomw.RequestID())
+   e.Use(echomw.RequestLoggerWithConfig(echomw.RequestLoggerConfig{
+       LogURI: true, LogStatus: true, LogMethod: true,
+       LogLatency: true, LogRequestID: true, LogError: true, HandleError: true,
+       LogValuesFunc: func(_ echo.Context, v echomw.RequestLoggerValues) error {
+           fields := []zap.Field{
+               zap.String("method", v.Method),
+               zap.String("uri", v.URI),
+               zap.Int("status", v.Status),
+               zap.Duration("latency", v.Latency),
+               zap.String("request_id", v.RequestID),
+           }
+           if v.Error != nil && v.Status >= http.StatusInternalServerError {
+               log.Error("http request", append(fields, zap.Error(v.Error))...)
+               return nil
+           }
+           log.Info("http request", fields...)
+           return nil
+       },
+   }))
+   ```
+
+2. **Centralize Echo-Level Errors as RFC 9457 Problem Details**
+
+   `internal/platform/httpserver/error_handler.go` ensures even unmatched `404`s, `413 BodyLimit`, and recovered panics return consistent `application/problem+json` payloads and **never leak internal 500 details** to clients.
+
+3. **Graceful Shutdown with `context.WithoutCancel`**
+
+   When Kubernetes or Docker sends `SIGTERM`, `signal.NotifyContext` cancels `ctx`. C3 detaches cancellation with `context.WithoutCancel(ctx)` and drains in-flight requests cleanly within `ShutdownTimeout`:
+
+   ```go title="internal/platform/httpserver/server.go"
+   case <-ctx.Done():
+       s.log.Info("http server shutting down")
+       shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.cfg.ShutdownTimeout)
+       defer cancel()
+       if err := srv.Shutdown(shutdownCtx); err != nil {
+           return err
+       }
+       return <-errCh
+   ```
+
+   <Aside type="note" title="Why context.WithoutCancel?">
+     Passing `context.Background()` directly inside a function that already takes `ctx` triggers the `contextcheck` linter and drops context values. `context.WithoutCancel(ctx)` preserves trace/request values while giving `srv.Shutdown` a fresh deadline.
+   </Aside>
+
+</Steps>
+
+---
+
+## Files to Study
+
+- `internal/platform/httpserver/server.go`
+- `internal/platform/httpserver/error_handler.go`
+- `internal/platform/httpserver/server_test.go`
+
+## Hands-On Exercise
+
+1. Add Echo's built-in `echomw.RateLimiter(echomw.NewRateLimiterMemoryStore(20))` behind a `RATE_LIMIT_RPS` config option.
+2. Add a test in `server_test.go` verifying burst requests receive HTTP `429 Too Many Requests`.

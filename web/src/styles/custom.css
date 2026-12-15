@@ -1,0 +1,23 @@
+/* Clean docs.page-inspired minimal palette & crisp reading rhythm */
+:root {
+  --sl-color-accent-low: #0b2d3c;
+  --sl-color-accent: #00add8;
+  --sl-color-accent-high: #a6e9f9;
+  --sl-font: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif;
+  --sl-font-mono: ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace;
+}
+
+:root[data-theme='light'] {
+  --sl-color-accent-low: #e0f5fb;
+  --sl-color-accent: #007d9c;
+  --sl-color-accent-high: #083b4c;
+}
+
+.sl-markdown-content {
+  line-height: 1.7;
+}
+
+.sl-markdown-content table {
+  display: table;
+  width: 100%;
+}

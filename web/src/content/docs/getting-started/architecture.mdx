@@ -1,0 +1,93 @@
+---
+title: Architecture & Separation of Concerns
+description: Understand C3's directory layout, inward dependency direction, Composition Root, and why domain packages stay 100% framework-agnostic.
+---
+
+import { FileTree, Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+
+C3 organizes code by **vertical feature slices** (`internal/note/`) plus shared **platform infrastructure** (`internal/platform/`), wired together once in the **Composition Root** (`cmd/api/main.go`).
+
+## Repository Map
+
+<FileTree>
+
+- .github/workflows/
+  - ci.yml Automated PR CI (lint, sqlc diff, Safe-Drop guard, Postgres race tests)
+- cmd/api/
+  - **main.go** Composition Root ONLY — zero business logic or SQL
+- internal/
+  - config/ Typed env loading (caarlos0/env + prod JWT guard)
+  - platform/
+    - logger/ Uber Zap factory (dev vs prod)
+    - auth/ golang-jwt/v5 + echo-jwt/v4 + RequireBearerAuth
+    - database/ pgxpool + goose/v3 advisory locks + Safe-Drop guard
+    - httpserver/ Echo v4 + Huma v2 (OpenAPI 3.1 + Scalar + bearerAuth)
+  - note/ Vertical feature slice (strict layer separation)
+    - sql/queries.sql Raw PostgreSQL queries
+    - notesql/ sqlc-generated type-safe pgx/v5 code (DO NOT EDIT)
+    - model.go Pure domain entity & sentinel errors
+    - repository.go Consumer-owned Repository seam + MemoryRepository
+    - postgres_repository.go Thin adapter wrapping notesql.Queries
+    - service.go Business rules (zero HTTP/SQL/JWT imports)
+    - handler.go Thin Huma v2 transport adapter
+- migrations/
+  - embed.go Embeds *.sql into the Go binary
+  - 00001_create_notes.sql Initial schema migration
+  - DEPRECATED.md Two-phase Deprecate-before-Drop registry
+- web/ This interactive Astro Starlight docs app
+- docker-compose.yml Local PostgreSQL 16 + optional Adminer
+- sqlc.yaml Compiles migrations/ + queries.sql into notesql/
+
+</FileTree>
+
+## Dependency Direction (Layer Separation)
+
+Every dependency points **inward** toward the pure domain (`note.Model` and `note.Service`):
+
+```text
+HTTP Request
+   │
+   ▼
+Echo v4 + echo-jwt/v4 + Huma v2   (internal/platform/httpserver & auth)
+   │
+   ▼
+note.Handler                      (Transport: DTOs, HTTP error mapping)
+   │
+   ▼
+note.Service                      (Domain: pure business rules — ZERO HTTP/SQL/JWT imports)
+   │
+   ▼
+note.Repository  ◄── interface seam owned by domain
+   ▲
+   ├── note.PostgresRepository    (Adapter: wraps sqlc notesql.Queries on pgx/v5)
+   └── note.MemoryRepository      (Adapter: fast in-memory store for unit tests)
+```
+
+<Aside type="caution" title="Why Not Top-Level controllers/, services/, models/, utils/?">
+  Splitting Go packages horizontally like Java/Spring creates circular imports, forces you to export internal details across packages, and scatters a single feature edit across five folders. Grouping by feature slice (`internal/note/`) keeps cohesion high while still maintaining crisp layers via separate files and interfaces.
+</Aside>
+
+## Stack Choice Summary
+
+<Tabs>
+  <TabItem label="HTTP & Docs">
+    - **Router & Middleware:** `github.com/labstack/echo/v4`
+    - **OpenAPI 3.1 + Validation:** `github.com/danielgtaylor/huma/v2`
+    - **Interactive UI:** **Scalar** at `/docs` (replaces legacy Swagger UI)
+  </TabItem>
+  <TabItem label="Auth & Security">
+    - **JWT Middleware:** `github.com/labstack/echo-jwt/v4`
+    - **Token Signing/Parsing:** `github.com/golang-jwt/jwt/v5`
+    - **OpenAPI Integration:** `auth.RequireBearerAuth` emits `bearerAuth` security automatically
+  </TabItem>
+  <TabItem label="Data & Migrations">
+    - **Driver & Pool:** `github.com/jackc/pgx/v5` (`pgxpool`)
+    - **Type-Safe SQL:** `sqlc` (`migrations/` + `queries.sql` → `notesql/`)
+    - **Auto Migrations:** `github.com/pressly/goose/v3` + Postgres session advisory lock
+  </TabItem>
+  <TabItem label="Core Tooling">
+    - **Logging:** `go.uber.org/zap`
+    - **Config:** `github.com/caarlos0/env/v11` + `joho/godotenv`
+    - **Testing & Lint:** `stretchr/testify`, `golangci-lint` v2, GitHub Actions CI
+  </TabItem>
+</Tabs>

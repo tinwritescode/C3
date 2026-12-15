@@ -1,0 +1,68 @@
+---
+title: Quick Start
+description: Boot local PostgreSQL, run the Go API with auto-migrations, and test JWT-protected endpoints in Scalar UI in under 2 minutes.
+---
+
+import { Steps, Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+
+Follow these steps to run **C3** locally, inspect the live OpenAPI 3.1 Scalar page, and verify the full CI pipeline on your machine.
+
+<Steps>
+
+1. **Copy environment defaults and start PostgreSQL 16**
+
+   Docker Compose spins up PostgreSQL 16 with healthchecks (and optional Adminer UI on `:8081` via `--profile tools`).
+
+   <Tabs>
+     <TabItem label="Postgres only">
+       ```bash
+       cp .env.example .env
+       make up
+       ```
+     </TabItem>
+     <TabItem label="Postgres + Adminer UI">
+       ```bash
+       cp .env.example .env
+       make db-tools
+       ```
+     </TabItem>
+   </Tabs>
+
+2. **Start the Go API server (auto-migrates on boot)**
+
+   ```bash
+   make run
+   ```
+
+   On startup, `cmd/api/main.go` connects `pgxpool`, acquires a PostgreSQL session advisory lock, runs all embedded `migrations/*.sql` automatically via `goose/v3`, and starts Echo v4 + Huma v2 on `:8080`.
+
+3. **Test JWT Auth live in Scalar UI**
+
+   Open **`http://localhost:8080/docs`** in your browser:
+
+   - Call **`POST /api/v1/auth/token`** with the pre-filled dev credentials (`demo` / `demo1234`) to receive an `access_token`.
+   - Click **Auth → `bearerAuth`** in Scalar and paste the raw `access_token`.
+   - Call **`GET /api/v1/auth/me`** and **`POST /api/v1/notes`** directly from the browser!
+
+   <Aside type="tip" title="OpenAPI 3.1 Spec URLs">
+     Machine-readable specs are always served at `/openapi.json` and `/openapi.yaml` — generated straight from your Go structs with zero Swagger annotations.
+   </Aside>
+
+4. **Run the full local CI suite**
+
+   ```bash
+   # Format check, go vet, golangci-lint, sqlc vet/diff, and unit + safe-drop guard tests
+   make ci
+
+   # Run including real PostgreSQL integration tests
+   TEST_DATABASE_URL="postgres://postgres:postgres@localhost:5432/c3?sslmode=disable" go test -race -v ./...
+   ```
+
+</Steps>
+
+## Running This Docs App
+
+```bash
+make docs          # Live-reloading dev server with full-text search
+make docs-build    # Production static build into web/dist
+```

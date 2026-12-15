@@ -1,0 +1,55 @@
+---
+title: Best Practices & GoLand Setup
+description: Side-by-side Bad Practice vs. Best Practice comparisons for SoC, DRY, library selection, and JetBrains GoLand configuration.
+---
+
+import { Tabs, TabItem, Aside, Steps } from '@astrojs/starlight/components';
+
+## Bad Practice vs. Best Practice
+
+<Tabs>
+  <TabItem label="Separation of Concerns">
+    - **Bad Practice:** Fat handlers mixing JSON parsing, validation, JWT decoding, SQL queries, and error formatting; or Java-style top-level `controllers/`, `services/`, `models/`, `utils/` folders causing circular imports.
+    - **Best Practice (C3):** Vertical slices (`internal/note/`) with strict inward dependencies: `Handler -> Service -> Repository interface <- PostgresRepository`. Domain files have **zero** Echo, Huma, JWT, or `pgx` imports.
+  </TabItem>
+  <TabItem label="DRY — The Go Way">
+    - **Bad Practice:** Creating a dumping-ground `utils/` package, or copying request structs + Swagger comments + manual validation + per-handler JWT checks.
+    - **Best Practice (C3):** Single source of truth for **behavior and policy**:
+      - Huma struct tags drive validation + RFC 9457 errors + OpenAPI 3.1 + Scalar UI.
+      - `auth.RequireBearerAuth` drives `echo-jwt/v4` enforcement + OpenAPI `bearerAuth` together.
+      - `sqlc.yaml` reads `migrations/` directly as the schema source of truth.
+    - **When NOT to DRY:** Keep Transport DTOs (`createNoteInput`), Domain Entities (`note.Note`), and DB Row Structs (`notesql.Note`) separate — they change for different reasons.
+  </TabItem>
+  <TabItem label="Library-First Rule">
+    - **Bad Practice:** Hand-rolling routers, panic recovery, CORS, JSON loggers, JWT parsers, or raw `rows.Scan` loops.
+    - **Best Practice (C3):** Adopt well-maintained libraries (`echo/v4`, `huma/v2` + Scalar, `echo-jwt/v4`, `golang-jwt/jwt/v5`, `pgx/v5`, `sqlc`, `goose/v3`, `zap`, `caarlos0/env/v11`, `testify`) isolated behind clean seams in `internal/platform/`.
+  </TabItem>
+</Tabs>
+
+---
+
+## GoLand IDE Setup Checklist
+
+<Steps>
+
+1. **Enable `golangci-lint` v2 in GoLand**
+
+   Open *Settings → Go → Linters*, enable **`golangci-lint`**, and point it to `.golangci.yml` at the repository root. GoLand will immediately highlight unhandled errors (`errcheck`), unclosed response bodies (`bodyclose`), detached contexts (`contextcheck`), and error wrapping mistakes (`errorlint`).
+
+2. **Enable `-race` in Default Go Test Template**
+
+   Open *Run → Edit Configurations → Edit configuration templates → Go Test* and add `-race` to **Go tool arguments**. Every test you click in GoLand — including the Safe-Drop migration guard — runs with Go's race detector.
+
+3. **Connect GoLand's Database Tool Window**
+
+   Start Postgres with `make up` and connect GoLand's Database tool window to `localhost:5432` (database `c3`, user/pass `postgres`). You get live SQL autocomplete and schema inspection inside `migrations/*.sql` and `internal/note/sql/queries.sql`.
+
+4. **Navigate Clean Seams with *Go to Implementation***
+
+   Place your cursor on `note.Repository` and press **`Cmd+Option+B`** (macOS) or **`Ctrl+Alt+B`** (Windows/Linux) to jump straight between `MemoryRepository` and `PostgresRepository`.
+
+</Steps>
+
+<Aside type="tip" title="Zero Drift Between GoLand and CI">
+  Because `.golangci.yml` and `sqlc.yaml` live at the repository root, GoLand enforces the exact same rules that `.github/workflows/ci.yml` verifies on every Pull Request.
+</Aside>

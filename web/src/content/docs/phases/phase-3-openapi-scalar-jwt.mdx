@@ -1,0 +1,108 @@
+---
+title: "Phase 3: OpenAPI 3.1, Scalar UI & JWT BearerAuth"
+description: Days 5–6 — Replace legacy Swagger comments with Huma v2 + Scalar UI, and enforce JWT BearerAuth with echo-jwt/v4 from a single DRY seam.
+---
+
+import { Steps, Aside, Tabs, TabItem, Badge } from '@astrojs/starlight/components';
+
+<Badge text="Days 5–6" variant="tip" /> <Badge text="API Contract & Auth" variant="note" />
+
+**Goal:** Eliminate duplicate Swagger annotations, manual request validators, and repetitive JWT checks. One typed Go struct drives validation + OpenAPI 3.1 + Scalar docs, and one `auth.RequireBearerAuth` helper enforces `echo-jwt/v4` + OpenAPI `bearerAuth` together.
+
+---
+
+## Single Source of Truth (DRY)
+
+<Tabs>
+  <TabItem label="Best Practice (Huma v2 + Scalar)">
+    One Go struct defines JSON binding, runtime validation (`422` RFC 9457 Problem Details), OpenAPI 3.1 schema, and Scalar UI examples:
+
+    ```go title="internal/note/handler.go"
+    type createNoteInput struct {
+        Body struct {
+            Title string `json:"title" minLength:"1" maxLength:"120" required:"true" example:"Master Go SoC" doc:"Short title of the note"`
+            Body  string `json:"body,omitempty" maxLength:"5000" example:"Use battle-tested libraries behind clean seams." doc:"Optional body"`
+        }
+    }
+    ```
+  </TabItem>
+  <TabItem label="Bad Practice (Legacy Swagger Comments)">
+    Maintaining `@Param`, `@Success`, `@Failure` comments above handlers alongside separate `validate:"..."` struct tags — they inevitably drift out of sync with real responses.
+  </TabItem>
+</Tabs>
+
+---
+
+## Code Walkthrough in C3
+
+<Steps>
+
+1. **Enable Scalar UI & OpenAPI 3.1 `bearerAuth` Scheme**
+
+   In `internal/platform/httpserver/server.go`, Huma v2 mounts on Echo v4 with `DocsRendererScalar` (no Swagger UI) and registers the OpenAPI 3.1 `bearerAuth` security scheme:
+
+   ```go title="internal/platform/httpserver/server.go"
+   humaCfg := huma.DefaultConfig("C3 API", "1.0.0")
+   humaCfg.OpenAPIPath = "/openapi"
+   humaCfg.DocsPath = "/docs"
+   humaCfg.DocsRenderer = huma.DocsRendererScalar
+   humaCfg.Components.SecuritySchemes = map[string]*huma.SecurityScheme{
+       auth.BearerSchemeName: {
+           Type:         "http",
+           Scheme:       "bearer",
+           BearerFormat: "JWT",
+           Description:  "JWT issued by POST /api/v1/auth/token.",
+       },
+   }
+   api := humaecho.NewV4(e, humaCfg)
+   ```
+
+2. **Enforce `echo-jwt/v4` + Emit OpenAPI `security` in One Place**
+
+   `internal/platform/auth/middleware.go` combines `github.com/labstack/echo-jwt/v4` with Huma's `UseSimpleModifier` and `UseMiddleware`:
+
+   ```go title="internal/platform/auth/middleware.go"
+   func RequireBearerAuth(api huma.API, tm *TokenManager, prefixes ...string) *huma.Group {
+       group := huma.NewGroup(api, prefixes...)
+
+       // 1. Automatically document bearerAuth in OpenAPI 3.1 & Scalar UI
+       group.UseSimpleModifier(func(op *huma.Operation) {
+           op.Security = append(op.Security, map[string][]string{BearerSchemeName: {}})
+       })
+
+       // 2. Enforce echo-jwt/v4 on every request in this group
+       echoMW := NewEchoJWTMiddleware(tm)
+       group.UseMiddleware(func(ctx huma.Context, next func(huma.Context)) {
+           ec := humaecho.UnwrapV4(ctx)
+           // ... validates Bearer JWT via echo-jwt/v4 and propagates Principal into ctx
+       })
+       return group
+   }
+   ```
+
+   <Aside type="tip" title="Zero Auth Imports Inside Feature Slices">
+     In `cmd/api/main.go`, you simply call `protectedAPI := auth.RequireBearerAuth(srv.API(), tokenManager)` and pass `protectedAPI` to `noteHandler.RegisterRoutes(protectedAPI)`. `internal/note` stays completely decoupled from JWT libraries!
+   </Aside>
+
+3. **Test Live Inside Scalar `/docs`**
+
+   - Run `make up && make run` and open `http://localhost:8080/docs`.
+   - Execute `POST /api/v1/auth/token` with `demo` / `demo1234`.
+   - Paste `access_token` into Scalar's **Auth (`bearerAuth`)** field.
+   - Try `GET /api/v1/auth/me` and `POST /api/v1/notes`.
+
+</Steps>
+
+---
+
+## Files to Study
+
+- `internal/platform/auth/jwt.go`
+- `internal/platform/auth/middleware.go`
+- `internal/platform/auth/handler.go`
+- `internal/platform/auth/auth_test.go`
+
+## Hands-On Exercise
+
+1. Add a `RequireRole(role string)` middleware helper in `internal/platform/auth/` that reads `auth.PrincipalFromContext(ctx)` and returns `403 Forbidden` if the role does not match.
+2. Protect `DELETE /api/v1/notes/{id}` with an `admin` role check and add a test proving `member` tokens receive `403`.

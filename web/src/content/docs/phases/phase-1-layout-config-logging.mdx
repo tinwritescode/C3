@@ -1,0 +1,92 @@
+---
+title: "Phase 1: Layout, Typed Config & Structured Logging"
+description: Days 1–2 — Stop scattering os.Getenv and fmt.Println across your Go backend. Build a clean Composition Root with caarlos0/env and Uber Zap.
+---
+
+import { Steps, Aside, Badge } from '@astrojs/starlight/components';
+
+<Badge text="Days 1–2" variant="tip" /> <Badge text="Foundation" variant="note" />
+
+**Goal:** Establish compiler-enforced boundaries (`cmd/` vs `internal/`), load strongly-typed configuration once at startup with fail-fast security checks, and inject structured logging explicitly.
+
+---
+
+## Why This Phase Matters
+
+<Aside type="danger" title="Common Bad Practices to Avoid">
+  - Calling `os.Getenv("DATABASE_URL")` inside random repositories or handlers (breaks tests, hides required config until runtime).
+  - Creating package-level globals like `var DB *pgxpool.Pool` or `var Log *zap.Logger` (creates hidden coupling and race conditions in parallel tests).
+  - Using `fmt.Println` or `log.Printf` instead of structured JSON logging.
+</Aside>
+
+<Aside type="tip" title="The C3 Best Practice">
+  Parse all environment variables **once** into a single typed `config.Config` struct, construct `*zap.Logger` in `cmd/api/main.go`, and pass dependencies explicitly through constructors (`NewService(repo, log)`).
+</Aside>
+
+---
+
+## Code Walkthrough in C3
+
+<Steps>
+
+1. **Enforce Encapsulation with `cmd/` and `internal/`**
+
+   Go's compiler prevents any external module from importing packages under `internal/`. Keep `cmd/api/main.go` thin — it is the **Composition Root** that only wires dependencies together and manages process lifecycle.
+
+2. **Load Strongly-Typed Config with Fail-Fast Guards**
+
+   Instead of hand-writing `strconv.Atoi` and `time.ParseDuration`, C3 uses `github.com/caarlos0/env/v11` + `joho/godotenv` in `internal/config/config.go`:
+
+   ```go title="internal/config/config.go"
+   type Config struct {
+       AppEnv           string        `env:"APP_ENV" envDefault:"development"`
+       Addr             string        `env:"ADDR" envDefault:":8080"`
+       RequestTimeout   time.Duration `env:"REQUEST_TIMEOUT" envDefault:"15s"`
+       JWTSecret        string        `env:"JWT_SECRET" envDefault:"dev-only-change-me-in-production-32bytes"`
+       DatabaseURL      string        `env:"DATABASE_URL" envDefault:"postgres://postgres:postgres@localhost:5432/c3?sslmode=disable"`
+       DBAutoMigrate    bool          `env:"DB_AUTO_MIGRATE" envDefault:"true"`
+   }
+
+   func Load() (Config, error) {
+       _ = godotenv.Load()
+       cfg, err := env.ParseAs[Config]()
+       if err != nil {
+           return Config{}, fmt.Errorf("parse config from env: %w", err)
+       }
+       // Refuse to boot in production with the local dev secret!
+       if cfg.IsProduction() && (cfg.JWTSecret == "" || cfg.JWTSecret == DefaultJWTSecret) {
+           return Config{}, errors.New("JWT_SECRET must be set to a strong secret in production")
+       }
+       return cfg, nil
+   }
+   ```
+
+3. **Build Structured Logging Once with Uber Zap**
+
+   `internal/platform/logger/logger.go` returns a human-readable console logger in development and a fast JSON logger in production. Each layer receives a scoped child logger via `log.Named("database")`, `log.Named("note")`, etc.
+
+   ```go title="cmd/api/main.go"
+   log, err := logger.New(cfg.IsProduction())
+   if err != nil {
+       return err
+   }
+   defer func() { _ = log.Sync() }()
+
+   noteService := note.NewService(noteRepo, log.Named("note"))
+   ```
+
+</Steps>
+
+---
+
+## Files to Study
+
+- `internal/config/config.go` & `internal/config/config_test.go`
+- `internal/platform/logger/logger.go`
+- `cmd/api/main.go`
+
+## Hands-On Exercise
+
+1. Add a `LogLevel string` (`env:"LOG_LEVEL" envDefault:"info"`) field to `config.Config`.
+2. Update `logger.New(isProd bool, level string)` to parse it with `zapcore.ParseLevel(level)`.
+3. Write a unit test in `internal/config/config_test.go` verifying `LOG_LEVEL=debug` is parsed cleanly and invalid values are rejected.
