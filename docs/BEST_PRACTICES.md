@@ -1,25 +1,23 @@
-# Go Web Codebase Best Practices (Libraries, SoC, Layer Separation, DRY & GoLand)
+# Go Web Codebase Best Practices (Libraries, OpenAPI 3.1, SoC, DRY & GoLand)
 
 This guide compares common **bad practices** against idiomatic **Go best practices**, with direct references to how `C3` solves each problem.
 
 ---
 
-## 0. Don't Reinvent the Wheel (Use Well-Maintained Libraries)
+## 0. Don't Reinvent the Wheel (Use Modern, Well-Maintained Libraries)
 
-### Bad Practice #0: Building Infrastructure from Scratch
-Hand-rolling a custom trie router on raw `net/http`, custom CORS headers, custom panic recovery, custom JSON logging, custom env parsing, and manual `if len(req.Title) == 0` checks in every handler leads to:
-- Slower delivery and high maintenance burden
-- Subtle security and concurrency bugs (CORS edge cases, slowloris, malformed JSON, unescaped logs)
-- High onboarding cost for teammates
+### Bad Practice #0: Building Infrastructure from Scratch or Using Outdated Tools
+- Hand-rolling a custom router on raw `net/http`, custom CORS, panic recovery, JSON logging, or env parsing.
+- Using legacy **Swagger 2.0 / `swaggo` comment annotations** (`// @Param ... // @Success 200 ...`) that constantly drift out of sync with Go code and render the dated Swagger UI.
 
-### Best Practice: Adopt Battle-Tested Go Libraries Behind Clean Seams
-Use well-maintained libraries for solved problems, and wrap their setup in thin `internal/platform/` modules so your **domain packages never couple directly to HTTP or framework internals**:
+### Best Practice: Modern Battle-Tested Go Stack Behind Clean Seams
+Use well-maintained libraries for solved problems, wrapped inside thin `internal/platform/` modules so your **domain packages never couple directly to HTTP or framework internals**:
 
 | Concern | Recommended Go Library | Alternatives |
 |---|---|---|
 | **Web Framework** | `github.com/labstack/echo/v4` | `github.com/gin-gonic/gin`, `github.com/go-chi/chi/v5` |
+| **OpenAPI 3.1 + Validation + Docs UI** | `github.com/danielgtaylor/huma/v2` + **Scalar UI** (`/docs`) | `oapi-codegen` (spec-first) + Scalar |
 | **Structured Logging** | `go.uber.org/zap` | `github.com/rs/zerolog` |
-| **Validation** | `github.com/go-playground/validator/v10` | `github.com/go-ozzo/ozzo-validation/v4` |
 | **Config / Env** | `github.com/caarlos0/env/v11` + `joho/godotenv` | `github.com/spf13/viper`, `github.com/knadh/koanf` |
 | **SQL / Postgres** | `github.com/jackc/pgx/v5` + `sqlc` | `gorm.io/gorm`, `github.com/jmoiron/sqlx` |
 | **DB Migrations** | `github.com/pressly/goose/v3` | `github.com/golang-migrate/migrate/v4` |
@@ -32,7 +30,7 @@ Use well-maintained libraries for solved problems, and wrap their setup in thin 
 
 ### Bad Practice #1: Fat Handlers Mixing HTTP, Business Rules, and SQL
 ```go
-// BAD: One Echo handler parses JSON, checks business rules, runs SQL, and formats errors.
+// BAD: One handler parses JSON, checks business rules, runs SQL, and formats errors.
 func CreateNote(c echo.Context) error {
     var req Note
     _ = c.Bind(&req)
@@ -49,13 +47,13 @@ func CreateNote(c echo.Context) error {
 
 ### Best Practice: Strict Layer Separation Pointing Inward
 ```text
-Echo Request -> Handler (Transport) -> Service (Domain) -> Repository Interface <- DB Adapter
+Echo + Huma Request -> Handler (Transport) -> Service (Domain) -> Repository Interface <- DB Adapter
 ```
 
-- **Transport (`internal/note/handler.go`)**: Calls `httpserver.BindAndValidate[T](c)`, calls `Service`, maps domain errors via `mapDomainError`, returns `c.JSON(...)`.
-- **Domain (`internal/note/service.go`, `model.go`)**: Pure business rules & sentinel errors. **Zero Echo or `net/http` imports.**
+- **Transport (`internal/note/handler.go`)**: Typed Huma input/output structs (`createNoteInput`, `noteOutput`) drive validation AND OpenAPI 3.1 automatically; handlers only invoke `Service` and translate domain errors via `mapDomainError`.
+- **Domain (`internal/note/service.go`, `model.go`)**: Pure business rules & sentinel errors. **Zero Echo, Huma, or `net/http` imports.**
 - **Persistence (`internal/note/repository.go`)**: Small `Repository` interface defined by the consumer; concrete adapters (in-memory, `pgx`/`sqlc`, GORM) satisfy it without touching business logic.
-- **Composition Root (`cmd/api/main.go`)**: Loads config, builds `zap.Logger`, wires Echo + repositories + services + handlers, runs graceful shutdown. **No global singletons (`var DB`, `var Log`).**
+- **Composition Root (`cmd/api/main.go`)**: Loads config, builds `zap.Logger`, wires Echo + Huma + repositories + services + handlers, runs graceful shutdown. **No global singletons (`var DB`, `var Log`).**
 
 ---
 
@@ -63,7 +61,7 @@ Echo Request -> Handler (Transport) -> Service (Domain) -> Repository Interface 
 Splitting an app into top-level `controllers/`, `services/`, `models/`, `utils/` leads to circular imports, exported internals everywhere, and touching 5 folders for 1 feature change.
 
 ### Best Practice: `internal/` + Vertical Feature Slices + `internal/platform/`
-- Put shared infrastructure setup in `internal/platform/` (`httpserver`, `logger`, `validator`).
+- Put shared infrastructure setup in `internal/platform/` (`httpserver`, `logger`).
 - Put each business capability in its own vertical slice under `internal/<feature>/` (`internal/note/`).
 - Never create grab-bag packages named `utils/`, `helpers/`, or `common/`.
 
@@ -73,14 +71,13 @@ Splitting an app into top-level `controllers/`, `services/`, `models/`, `utils/`
 
 | Repeated Boilerplate (Bad Practice) | Idiomatic DRY Solution in `C3` |
 |---|---|
-| Repeating `c.Bind(&req)` + `c.Validate(&req)` + 400 error checks in every handler | Single generic helper `httpserver.BindAndValidate[T](c)` (`internal/platform/httpserver/bind.go`) |
-| Formatting JSON errors and logging 500s in every `if err != nil` | Single centralized Echo `HTTPErrorHandler` (`internal/platform/httpserver/error_handler.go`) |
-| Writing manual `if req.Title == ""` checks everywhere | Declarative struct tags via `go-playground/validator/v10` (`validate:"required,min=1,max=120"`) |
+| Writing request structs + manual validation checks + separate Swagger comments | Single typed Huma struct (`minLength:"1" maxLength:"120" required:"true" doc:"..."`) generates validation, RFC 9457 errors, OpenAPI 3.1 spec, and Scalar docs (`internal/note/handler.go`) |
+| Formatting JSON errors and logging 500s in every `if err != nil` | RFC 9457 Problem Details via Huma + `httpserver.InternalError` & `NewErrorHandler` (`internal/platform/httpserver/error_handler.go`) |
 | Copy-pasting CORS, panic recovery, request ID, timeout, body limits | Configured once in `httpserver.New()` via Echo's built-in middlewares (`internal/platform/httpserver/server.go`) |
 | Calling `os.Getenv(...)` + `strconv.Atoi(...)` across packages | Parsed once into typed `config.Config` via `caarlos0/env/v11` (`internal/config/config.go`) |
 
 ### When NOT to DRY
-Keep **Transport Request DTOs** (`createNoteRequest` with `validate` tags), **Domain Entities** (`note.Note`), and **Database Row Structs** separate. Merging them couples your public API schema directly to your database columns.
+Keep **Transport Input/Output Structs** (`createNoteInput`), **Domain Entities** (`note.Note`), and **Database Row Structs** separate. Merging them couples your public OpenAPI contract directly to your database schema.
 
 ---
 
@@ -88,5 +85,5 @@ Keep **Transport Request DTOs** (`createNoteRequest` with `validate` tags), **Do
 
 1. **Enable `golangci-lint` in GoLand** (*Settings → Go → Linters* → point to `.golangci.yml`): catches unhandled errors (`errcheck`), unclosed HTTP bodies (`bodyclose`), context leaks (`contextcheck`), and error wrapping issues (`errorlint`).
 2. **Add `-race` to the default Go Test Run Template**: GoLand runs every test with Go's race detector automatically.
-3. **Use *Go to Implementation* (`Cmd+Option+B` / `Ctrl+Alt+B`)** on `note.Repository` or `echo.Validator` to navigate seams cleanly.
-4. **Enforce `internal/` visibility**: GoLand flags invalid cross-package imports immediately in the editor.
+3. **Use *Go to Implementation* (`Cmd+Option+B` / `Ctrl+Alt+B`)** on `note.Repository` to navigate seams cleanly.
+4. **Use GoLand's built-in HTTP Client / OpenAPI preview** directly against `/openapi.json` alongside the live Scalar UI at `/docs`.

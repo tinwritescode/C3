@@ -1,8 +1,8 @@
 // Command api is the Composition Root for C3.
 //
 // Composition Root Rule (SoC): main() ONLY loads typed config, initializes
-// shared infrastructure (zap logger, Echo server), wires concrete feature
-// slices (Repository -> Service -> Handler), and manages graceful shutdown.
+// shared infrastructure (zap logger, Echo v4 + Huma v2 server), wires concrete
+// feature slices (Repository -> Service -> Handler), and manages graceful shutdown.
 // No business logic or SQL queries belong here.
 package main
 
@@ -43,10 +43,8 @@ func run() error {
 	// Wire vertical feature slice: Repository -> Service -> Handler.
 	noteRepo := note.NewMemoryRepository()
 	noteService := note.NewService(noteRepo, log.Named("note"))
-	noteHandler := note.NewHandler(noteService)
-
-	apiV1 := srv.Echo().Group("/api/v1")
-	noteHandler.RegisterRoutes(apiV1.Group("/notes"))
+	noteHandler := note.NewHandler(noteService, log.Named("note.http"))
+	noteHandler.RegisterRoutes(srv.API())
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

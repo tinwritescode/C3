@@ -1,5 +1,5 @@
-// Package httpserver wires Echo v4, its battle-tested middleware stack, Zap
-// request logging, validation, and graceful shutdown behind a clean server module.
+// Package httpserver wires Echo v4, Huma v2 (OpenAPI 3.1 + Scalar UI),
+// battle-tested middlewares, Zap structured logging, and graceful shutdown.
 package httpserver
 
 import (
@@ -8,31 +8,41 @@ import (
 	"net"
 	"net/http"
 
+	"github.com/danielgtaylor/huma/v2"
+	"github.com/danielgtaylor/huma/v2/adapters/humaecho"
 	"github.com/labstack/echo/v4"
 	echomw "github.com/labstack/echo/v4/middleware"
 	"go.uber.org/zap"
 
 	"github.com/tinwritescode/C3/internal/config"
-	"github.com/tinwritescode/C3/internal/platform/validator"
 )
 
-// Server owns the configured Echo engine and HTTP server lifecycle.
+// Server owns the configured Echo v4 engine, Huma v2 OpenAPI 3.1 API, and
+// HTTP server lifecycle.
 type Server struct {
 	echo *echo.Echo
+	api  huma.API
 	cfg  config.Config
 	log  *zap.Logger
 }
 
-// New builds a production-ready Echo server with standard middlewares:
-// RequestID, Zap RequestLogger, Recover, BodyLimit, CORS, and ContextTimeout.
+type healthOutput struct {
+	Body struct {
+		Status string `json:"status" example:"ok" doc:"Current service health status"`
+	}
+}
+
+// New builds a production-ready Echo v4 + Huma v2 server with:
+//   - Echo middlewares: RequestID, Zap RequestLogger, Zap Recover, BodyLimit, CORS, ContextTimeout
+//   - Huma v2 OpenAPI 3.1 specs at /openapi.json and /openapi.yaml
+//   - Modern Scalar interactive API reference UI at /docs (no Swagger UI)
 func New(cfg config.Config, log *zap.Logger) *Server {
 	e := echo.New()
 	e.HideBanner = true
 	e.HidePort = true
-	e.Validator = validator.New()
 	e.HTTPErrorHandler = NewErrorHandler(log)
 
-	// Cross-cutting concerns wired once using Echo's well-maintained middleware.
+	// Cross-cutting concerns wired once via Echo's well-maintained middleware.
 	e.Use(echomw.RequestID())
 	e.Use(echomw.RequestLoggerWithConfig(echomw.RequestLoggerConfig{
 		LogURI:       true,
@@ -41,7 +51,7 @@ func New(cfg config.Config, log *zap.Logger) *Server {
 		LogLatency:   true,
 		LogRequestID: true,
 		LogError:     true,
-		HandleError:  true, // Invokes HTTPErrorHandler first so Status is accurate.
+		HandleError:  true,
 		LogValuesFunc: func(_ echo.Context, v echomw.RequestLoggerValues) error {
 			fields := []zap.Field{
 				zap.String("method", v.Method),
@@ -87,18 +97,46 @@ func New(cfg config.Config, log *zap.Logger) *Server {
 		}))
 	}
 
-	e.GET("/healthz", func(c echo.Context) error {
-		return c.JSON(http.StatusOK, map[string]string{"status": "ok"})
+	// OpenAPI 3.1 + modern Scalar docs UI (replaces legacy Swagger UI).
+	humaCfg := huma.DefaultConfig("C3 API", "1.0.0")
+	humaCfg.Info.Description = "Clean, idiomatic Go web architecture built with Echo v4, Huma v2 (OpenAPI 3.1 + Scalar), and Uber Zap."
+	humaCfg.OpenAPIPath = "/openapi"
+	humaCfg.DocsPath = "/docs"
+	humaCfg.DocsRenderer = huma.DocsRendererScalar
+	humaCfg.DocsRendererConfig = map[string]any{
+		"theme":    "kepler",
+		"darkMode": true,
+	}
+
+	api := humaecho.NewV4(e, humaCfg)
+
+	huma.Register(api, huma.Operation{
+		OperationID: "health-check",
+		Method:      http.MethodGet,
+		Path:        "/healthz",
+		Summary:     "Health check",
+		Description: "Returns service readiness status.",
+		Tags:        []string{"System"},
+	}, func(_ context.Context, _ *struct{}) (*healthOutput, error) {
+		resp := &healthOutput{}
+		resp.Body.Status = "ok"
+		return resp, nil
 	})
 
 	return &Server{
 		echo: e,
+		api:  api,
 		cfg:  cfg,
 		log:  log,
 	}
 }
 
-// Echo exposes the underlying *echo.Echo for route group registration.
+// API returns the Huma v2 API instance for registering typed, OpenAPI-documented routes.
+func (s *Server) API() huma.API {
+	return s.api
+}
+
+// Echo exposes the underlying *echo.Echo when lower-level Echo hooks are needed.
 func (s *Server) Echo() *echo.Echo {
 	return s.echo
 }
@@ -129,7 +167,11 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		s.log.Info("http server listening", zap.String("addr", ln.Addr().String()))
+		s.log.Info("http server listening",
+			zap.String("addr", ln.Addr().String()),
+			zap.String("docs", "/docs"),
+			zap.String("openapi", "/openapi.json"),
+		)
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 			return

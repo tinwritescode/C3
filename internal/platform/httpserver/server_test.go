@@ -8,9 +8,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/danielgtaylor/huma/v2"
 	"github.com/labstack/echo/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -34,28 +36,75 @@ func testConfig() config.Config {
 	}
 }
 
-type samplePayload struct {
-	Title string `json:"title" validate:"required,min=3,max=20"`
+type sampleInput struct {
+	Body struct {
+		Title string `json:"title" minLength:"3" maxLength:"20" required:"true"`
+	}
 }
 
-func TestServerBindValidateErrorsAndRecover(t *testing.T) {
+type sampleOutput struct {
+	Body struct {
+		Title string `json:"title"`
+	}
+}
+
+func TestServerOpenAPIScalarDocsValidationAndRecover(t *testing.T) {
 	srv := httpserver.New(testConfig(), zap.NewNop())
 
-	srv.Echo().POST("/sample", func(c echo.Context) error {
-		req, err := httpserver.BindAndValidate[samplePayload](c)
-		if err != nil {
-			return err
-		}
-		return c.JSON(http.StatusCreated, req)
+	huma.Register(srv.API(), huma.Operation{
+		OperationID:   "create-sample",
+		Method:        http.MethodPost,
+		Path:          "/sample",
+		DefaultStatus: http.StatusCreated,
+	}, func(_ context.Context, input *sampleInput) (*sampleOutput, error) {
+		resp := &sampleOutput{}
+		resp.Body.Title = input.Body.Title
+		return resp, nil
 	})
-	srv.Echo().GET("/boom", func(_ echo.Context) error {
-		return errors.New("secret db connection string")
+
+	huma.Register(srv.API(), huma.Operation{
+		OperationID: "boom",
+		Method:      http.MethodGet,
+		Path:        "/boom",
+	}, func(_ context.Context, _ *struct{}) (*struct{}, error) {
+		return nil, httpserver.InternalError(zap.NewNop(), errors.New("secret db connection string"))
 	})
+
 	srv.Echo().GET("/panic", func(_ echo.Context) error {
 		panic("unexpected crash")
 	})
 
-	t.Run("validates struct tags and returns 422 with JSON field names", func(t *testing.T) {
+	t.Run("serves modern Scalar UI at /docs instead of Swagger UI", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/docs", nil)
+		rec := httptest.NewRecorder()
+
+		srv.Handler().ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code)
+		assert.Contains(t, rec.Header().Get(echo.HeaderContentType), "text/html")
+		body := strings.ToLower(rec.Body.String())
+		assert.Contains(t, body, "scalar")
+		assert.NotContains(t, body, "swagger-ui")
+	})
+
+	t.Run("serves OpenAPI 3.1 JSON spec at /openapi.json", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/openapi.json", nil)
+		rec := httptest.NewRecorder()
+
+		srv.Handler().ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code)
+
+		var spec map[string]any
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &spec))
+		assert.Equal(t, "3.1.0", spec["openapi"])
+		paths, ok := spec["paths"].(map[string]any)
+		require.True(t, ok)
+		assert.Contains(t, paths, "/healthz")
+		assert.Contains(t, paths, "/sample")
+	})
+
+	t.Run("validates input via Huma schema and returns 422 Problem Details", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPost, "/sample", bytes.NewBufferString(`{"title":"ab"}`))
 		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 		rec := httptest.NewRecorder()
@@ -64,16 +113,10 @@ func TestServerBindValidateErrorsAndRecover(t *testing.T) {
 
 		require.Equal(t, http.StatusUnprocessableEntity, rec.Code)
 		assert.NotEmpty(t, rec.Header().Get(echo.HeaderXRequestID))
-
-		var errResp httpserver.ErrorResponse
-		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &errResp))
-		assert.Equal(t, "validation_failed", errResp.Error.Code)
-		details, ok := errResp.Error.Details.(map[string]any)
-		require.True(t, ok)
-		assert.Contains(t, details["title"], "at least 3")
+		assert.Contains(t, rec.Header().Get(echo.HeaderContentType), "application/problem+json")
 	})
 
-	t.Run("masks unexpected 500 error details from clients", func(t *testing.T) {
+	t.Run("masks internal 500 error details from clients", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/boom", nil)
 		rec := httptest.NewRecorder()
 

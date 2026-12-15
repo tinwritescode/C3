@@ -28,15 +28,23 @@ func newTestServer() *httpserver.Server {
 	srv := httpserver.New(cfg, zap.NewNop())
 	repo := note.NewMemoryRepository()
 	svc := note.NewService(repo, zap.NewNop())
-	handler := note.NewHandler(svc)
-	handler.RegisterRoutes(srv.Echo().Group("/api/v1/notes"))
+	handler := note.NewHandler(svc, zap.NewNop())
+	handler.RegisterRoutes(srv.API())
 	return srv
 }
 
-func TestNotesHTTPCRUD(t *testing.T) {
+func TestNotesHTTPCRUDAndOpenAPISpec(t *testing.T) {
 	srv := newTestServer()
 
-	// 1. Validation error on missing title -> 422 via go-playground/validator
+	// 0. OpenAPI 3.1 spec documents note endpoints automatically.
+	specReq := httptest.NewRequest(http.MethodGet, "/openapi.json", nil)
+	specRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(specRec, specReq)
+	require.Equal(t, http.StatusOK, specRec.Code)
+	assert.Contains(t, specRec.Body.String(), "/api/v1/notes")
+	assert.Contains(t, specRec.Body.String(), "/api/v1/notes/{id}")
+
+	// 1. Validation error on missing title -> 422 Problem Details via Huma schema
 	badReq := httptest.NewRequest(http.MethodPost, "/api/v1/notes", bytes.NewBufferString(`{"title":""}`))
 	badReq.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 	badRec := httptest.NewRecorder()
@@ -45,7 +53,7 @@ func TestNotesHTTPCRUD(t *testing.T) {
 
 	// 2. Create note -> 201
 	createReq := httptest.NewRequest(http.MethodPost, "/api/v1/notes",
-		bytes.NewBufferString(`{"title":"Architecture","body":"SoC + DRY + Battle-Tested Stack"}`))
+		bytes.NewBufferString(`{"title":"Architecture","body":"Echo + Huma + Scalar + Zap"}`))
 	createReq.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 	createRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(createRec, createReq)
@@ -61,11 +69,11 @@ func TestNotesHTTPCRUD(t *testing.T) {
 	srv.Handler().ServeHTTP(getRec, getReq)
 	require.Equal(t, http.StatusOK, getRec.Code)
 
-	// 4. Invalid UUID path param -> 400
+	// 4. Invalid UUID path param -> 422 (validated by Huma format:"uuid" schema)
 	invalidIDReq := httptest.NewRequest(http.MethodGet, "/api/v1/notes/not-a-uuid", nil)
 	invalidIDRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(invalidIDRec, invalidIDReq)
-	require.Equal(t, http.StatusBadRequest, invalidIDRec.Code)
+	require.Equal(t, http.StatusUnprocessableEntity, invalidIDRec.Code)
 
 	// 5. Delete note -> 204
 	delReq := httptest.NewRequest(http.MethodDelete, "/api/v1/notes/"+created.ID.String(), nil)
