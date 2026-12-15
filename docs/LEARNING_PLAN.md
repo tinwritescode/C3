@@ -1,6 +1,6 @@
 # Learning Plan: Building Production Go Web Backends (C3)
 
-This 6-phase plan teaches you how to build clean, scalable Go web services using **modern, battle-tested Go libraries** (Echo v4, Huma v2, Scalar OpenAPI 3.1, Zap, Env, Testify, Postgres/sqlc) while mastering **Separation of Concerns (SoC)**, **Layer Separation**, and **DRY**.
+This 6-phase plan teaches you how to build clean, scalable Go web services using **modern, battle-tested Go libraries** (Echo v4, Huma v2, Scalar OpenAPI 3.1, Zap, PostgreSQL `pgx/v5`, `goose/v3`, Testify) while mastering **Separation of Concerns (SoC)**, **Layer Separation**, **DRY**, and **Zero-Downtime Migrations**.
 
 ---
 
@@ -30,26 +30,31 @@ This 6-phase plan teaches you how to build clean, scalable Go web services using
 - **Exercise:** Add pagination query parameters (`limit`, `offset`) to `list-notes` using Huma `query:"..."` tags and inspect the updated Scalar UI at `/docs`.
 
 ## Phase 4: Vertical Slices & Strict Layer Separation (Days 7–9)
-**Goal:** Keep business logic 100% independent of Echo, Huma, HTTP, and database drivers.
+**Goal:** Keep business logic 100% independent of Echo, Huma, HTTP, and PostgreSQL drivers.
 
-- Structure each feature in `internal/<feature>/` with four clear roles:
+- Structure each feature in `internal/<feature>/` with clear roles:
   1. `model.go` — Pure domain structs & sentinel errors
-  2. `repository.go` — Consumer-owned persistence interface + adapter
-  3. `service.go` — Business rules, `google/uuid`, structured logging (**zero HTTP/Huma/Echo imports**)
-  4. `handler.go` — Thin Huma v2 transport adapter mapping DTOs & domain errors
+  2. `repository.go` — Consumer-owned persistence interface + in-memory fake for fast tests
+  3. `postgres_repository.go` — Real PostgreSQL adapter using `pgx/v5`
+  4. `service.go` — Business rules, `google/uuid`, structured logging (**zero HTTP/SQL imports**)
+  5. `handler.go` — Thin Huma v2 transport adapter mapping DTOs & domain errors
 - **Study in C3:** `internal/note/`.
-- **Exercise:** Add a second vertical slice `internal/user/` (Create/Get/List) registered on `srv.API()` and verify it appears automatically under a new `"Users"` section in Scalar `/docs`.
+- **Exercise:** Add a second vertical slice `internal/user/` (Create/Get/List) with its own `00002_create_users.sql` migration and verify it appears under `"Users"` in Scalar `/docs`.
 
-## Phase 5: Real Database Persistence (`pgx` + `sqlc` + `goose`) (Days 10–12)
-**Goal:** Prove your Layer Separation seam works in production.
+## Phase 5: PostgreSQL, Local Docker Compose & Safe Auto-Migrations (Days 10–12)
+**Goal:** Run reliable, zero-downtime database migrations across every environment.
 
-- Add PostgreSQL using `github.com/jackc/pgx/v5/pgxpool`, migrations via `pressly/goose/v3`, and type-safe SQL queries via `sqlc` (or `gorm.io/gorm`).
-- Implement `PostgresRepository` satisfying `note.Repository`.
-- Swap `note.NewMemoryRepository()` for `note.NewPostgresRepository(pool)` in `cmd/api/main.go` — verify `service.go` and `handler.go` require **zero edits**.
+- Run local dependencies via `docker-compose.yml` (`make up` / `make db-tools`).
+- Embed SQL migrations (`migrations/embed.go`) and auto-run them at server startup with `pressly/goose/v3` + PostgreSQL session advisory locks (`lock.NewPostgresSessionLocker()`).
+- Practice the **two-phase Deprecate-before-Drop** rule (`migrations/DEPRECATED.md`):
+  1. Release N: remove Go code, keep DB table/column, mark deprecated with `COMMENT ON`.
+  2. Release N+1: drop physically with `-- safe-drop: deprecated-in=<version> confirmed-unused-in-all-envs`.
+- **Study in C3:** `docker-compose.yml`, `migrations/`, `internal/platform/database/`.
+- **Exercise:** Try adding a migration with an unguarded `DROP TABLE` and run `go test ./...` to see `migration_guard_test.go` block it automatically.
 
 ## Phase 6: Testing with `testify`, Linting & Observability (Days 13–14+)
 **Goal:** Ship with confidence in GoLand and CI.
 
-- Unit-test pure domain logic without HTTP (`service_test.go`) and test HTTP + OpenAPI endpoints end-to-end with `httptest` + `testify/require` (`handler_test.go`).
+- Unit-test pure domain logic without HTTP/DB (`service_test.go`), test HTTP + OpenAPI (`handler_test.go`), and test real PostgreSQL migrations + SQL queries (`postgres_repository_test.go`).
 - Run `go test -race -cover ./...` and `golangci-lint run ./...` (configured in `.golangci.yml` for GoLand).
-- Next production upgrades: JWT auth (`echo-jwt/v4` + Huma OpenAPI security schemes) and OpenTelemetry (`otelecho`).
+- Next production upgrades: JWT auth (`echo-jwt/v4` + Huma OpenAPI security schemes), `sqlc` codegen for complex SQL queries, and OpenTelemetry (`otelecho`).
