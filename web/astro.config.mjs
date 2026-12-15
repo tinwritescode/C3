@@ -5,11 +5,34 @@ const apiBaseUrl = (process.env.PUBLIC_API_URL || 'http://localhost:8080').repla
 const scalarDocsUrl = `${apiBaseUrl}/docs`;
 
 export default defineConfig({
+  prefetch: {
+    prefetchAll: true,
+    defaultStrategy: 'viewport',
+  },
   integrations: [
     starlight({
       title: 'C3 Docs',
       description:
         'Interactive learning guide for C3 — clean Go web architecture with Echo v4, Huma v2 (Scalar), echo-jwt/v4, sqlc, PostgreSQL, and safe auto-migrations.',
+      head: [
+        {
+          tag: 'script',
+          attrs: { type: 'speculationrules' },
+          content: JSON.stringify({
+            prerender: [
+              {
+                where: {
+                  and: [
+                    { href_matches: '/*' },
+                    { not: { href_matches: '/404*' } },
+                  ],
+                },
+                eagerness: 'moderate',
+              },
+            ],
+          }),
+        },
+      ],
       social: [
         {
           icon: 'github',

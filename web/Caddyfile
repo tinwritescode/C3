@@ -11,6 +11,16 @@
 		respond "ok" 200
 	}
 
+	@immutable {
+		path /_astro/* /pagefind/*
+	}
+	header @immutable Cache-Control "public, max-age=31536000, immutable"
+
+	@html {
+		not path /_astro/* /pagefind/* /healthz
+	}
+	header @html Cache-Control "public, max-age=300, stale-while-revalidate=86400"
+
 	handle {
 		file_server
 	}

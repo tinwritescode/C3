@@ -1,4 +1,8 @@
 /* Clean docs.page-inspired minimal palette & crisp reading rhythm */
+@view-transition {
+  navigation: auto;
+}
+
 :root {
   --sl-color-accent-low: #0b2d3c;
   --sl-color-accent: #00add8;
@@ -11,6 +15,35 @@
   --sl-color-accent-low: #e0f5fb;
   --sl-color-accent: #007d9c;
   --sl-color-accent-high: #083b4c;
+}
+
+/* Keep header & sidebar rock-steady while smoothly cross-fading main content */
+header.header {
+  view-transition-name: site-header;
+}
+
+nav.sidebar {
+  view-transition-name: site-sidebar;
+}
+
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: 140ms;
+  animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+::view-transition-old(site-header),
+::view-transition-new(site-header),
+::view-transition-old(site-sidebar),
+::view-transition-new(site-sidebar) {
+  animation: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-old(root),
+  ::view-transition-new(root) {
+    animation: none;
+  }
 }
 
 .sl-markdown-content {
