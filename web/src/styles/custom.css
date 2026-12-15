@@ -1,0 +1,42 @@
+/* Native Cross-Document View Transitions & layout polish (colors owned by starlight-theme-vintage) */
+@view-transition {
+  navigation: auto;
+}
+
+/* Keep header & sidebar rock-steady while smoothly cross-fading main content */
+header.header {
+  view-transition-name: site-header;
+}
+
+nav.sidebar {
+  view-transition-name: site-sidebar;
+}
+
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: 140ms;
+  animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+::view-transition-old(site-header),
+::view-transition-new(site-header),
+::view-transition-old(site-sidebar),
+::view-transition-new(site-sidebar) {
+  animation: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-old(root),
+  ::view-transition-new(root) {
+    animation: none;
+  }
+}
+
+.sl-markdown-content {
+  line-height: 1.7;
+}
+
+.sl-markdown-content table {
+  display: table;
+  width: 100%;
+}

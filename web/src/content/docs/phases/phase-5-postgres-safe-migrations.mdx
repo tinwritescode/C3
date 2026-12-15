@@ -1,0 +1,74 @@
+---
+title: "Phase 5: PostgreSQL, Docker Compose & Safe Auto-Migrations"
+description: Days 10–12 — Run PostgreSQL locally with Docker Compose, auto-migrate on server boot with advisory locks, and enforce Deprecate-before-Drop in tests.
+---
+
+import { Steps, Aside, Badge } from '@astrojs/starlight/components';
+
+<Badge text="Days 10–12" variant="tip" /> <Badge text="Zero-Downtime DB" variant="note" />
+
+**Goal:** Eliminate manual SQL execution before deploys while guaranteeing rolling deployments and rollbacks **never crash due to dropped tables or columns**.
+
+---
+
+## Code Walkthrough in C3
+
+<Steps>
+
+1. **Local Development Services via `docker-compose.yml`**
+
+   `docker-compose.yml` runs PostgreSQL 16 Alpine with `pg_isready` healthchecks and persistent volume `c3_pgdata`, plus optional Adminer UI under `--profile tools`:
+
+   ```bash
+   make up         # Start PostgreSQL 16 on :5432
+   make db-tools   # Start PostgreSQL 16 + Adminer UI on :8081
+   make down       # Stop containers cleanly
+   ```
+
+2. **Embed SQL Migrations & Auto-Run With Postgres Advisory Locks**
+
+   `migrations/embed.go` embeds `migrations/*.sql` into the Go binary via `//go:embed *.sql`. On startup, `cmd/api/main.go` invokes `database.Migrate(...)` powered by `pressly/goose/v3` + `lock.NewPostgresSessionLocker()`:
+
+   ```go title="internal/platform/database/postgres.go"
+   sessionLocker, err := lock.NewPostgresSessionLocker(
+       lock.WithLockTimeout(5*time.Second, 30*time.Second),
+   )
+   provider, err := goose.NewProvider(
+       goose.DialectPostgres,
+       sqlDB,
+       migrationsFS,
+       goose.WithSessionLocker(sessionLocker),
+   )
+   results, err := provider.Up(ctx)
+   ```
+
+   <Aside type="note" title="Multi-Replica Safety">
+     When 5 replicas start simultaneously during a rolling rollout, PostgreSQL's session advisory lock ensures **only one replica runs pending migrations** while the other 4 wait safely and then see zero pending migrations.
+   </Aside>
+
+3. **Enforce Two-Phase Schema Removal (Deprecate-before-Drop)**
+
+   <Aside type="danger" title="Never Drop Tables/Columns in the Same Release">
+     If Release N removes Go code **and** runs `DROP TABLE`, older Release N-1 pods still serving traffic immediately fail, and rolling back Release N becomes impossible.
+   </Aside>
+
+   - **Release N:** Remove Go code using the table/column, keep the DB schema intact, add a deprecation migration with `COMMENT ON TABLE/COLUMN`, and record it in `migrations/DEPRECATED.md`.
+   - **Release N+1:** Once every environment runs Release N stably, drop the object in a new migration with `-- safe-drop: deprecated-in=<earlier-version> confirmed-unused-in-all-envs`.
+   - **Automated Guard:** `internal/platform/database/migration_guard.go` is run by `go test ./...` and GitHub Actions CI — any unapproved `DROP TABLE` / `DROP COLUMN` in `-- +goose Up` immediately **fails the build**.
+
+</Steps>
+
+---
+
+## Files to Study
+
+- `docker-compose.yml`
+- `migrations/embed.go`, `migrations/00001_create_notes.sql`, `migrations/DEPRECATED.md`
+- `internal/platform/database/postgres.go`
+- `internal/platform/database/migration_guard.go` & `migration_guard_test.go`
+
+## Hands-On Exercise
+
+1. Create a temporary migration `migrations/00002_bad_drop.sql` containing `DROP TABLE notes;` under `-- +goose Up`.
+2. Run `go test -v ./internal/platform/database` and observe the Safe-Drop guard rejecting it with exact instructions.
+3. Delete the temporary file and verify tests pass again.

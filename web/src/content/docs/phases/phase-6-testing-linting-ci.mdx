@@ -1,0 +1,68 @@
+---
+title: "Phase 6: Testing, Linting & GitHub Actions CI"
+description: Days 13–14+ — Combine fast unit tests, real PostgreSQL integration tests, golangci-lint v2, and automated pull-request CI.
+---
+
+import { Steps, Aside, Badge } from '@astrojs/starlight/components';
+
+<Badge text="Days 13–14+" variant="tip" /> <Badge text="Quality & CI" variant="note" />
+
+**Goal:** Ship every change with automated confidence — catching data races, lint violations, SQL drift, and unsafe migrations locally in GoLand and on every GitHub Pull Request.
+
+---
+
+## C3's Three-Tier Test Pyramid
+
+| Test Tier | What It Verifies | Where in C3 | Speed |
+|---|---|---|---|
+| **1. Pure Domain Unit Tests** | Business rules (`ErrInvalidTitle`, UUID, trim) with `MemoryRepository` — zero HTTP, zero DB | `internal/note/service_test.go`, `internal/config/config_test.go` | `< 5ms` |
+| **2. HTTP + Auth + OpenAPI Tests** | `echo-jwt/v4` `401`, Bearer CRUD, Scalar `/docs`, OpenAPI 3.1 spec, RFC 9457 `422`, panic recover | `internal/platform/auth/auth_test.go`, `internal/platform/httpserver/server_test.go`, `internal/note/handler_test.go` | `< 20ms` |
+| **3. Guard & Real Postgres Integration Tests** | Safe-Drop migration guard + idempotent `goose/v3` startup migration + `sqlc`/`pgx/v5` CRUD against real Postgres 16 | `internal/platform/database/migration_guard_test.go`, `internal/note/postgres_repository_test.go` | `< 200ms` |
+
+---
+
+## Automated GitHub Actions Pipeline
+
+<Steps>
+
+1. **`lint` Job (`.github/workflows/ci.yml`)**
+
+   Runs on every PR and push:
+   - `gofmt -l .` (enforces canonical formatting)
+   - `go vet ./...`
+   - `golangci-lint` v2 using `.golangci.yml` (`errcheck`, `bodyclose`, `contextcheck`, `errorlint`, `gocritic`, `revive`, `staticcheck`)
+   - `sqlc vet && sqlc diff` (guarantees generated `notesql/` matches `migrations/` and `queries.sql`)
+   - `docker compose config -q`
+
+2. **`test` Job (with PostgreSQL 16 Service Container)**
+
+   - Boots `postgres:16-alpine` with `pg_isready` healthchecks
+   - Runs `TestValidateMigrationsSafeDropGuard` explicitly
+   - Runs `go test -race -coverprofile=coverage.out -v ./...` against `TEST_DATABASE_URL`
+   - Verifies `go build ./...`
+
+3. **`docs` Job (Frontend Docs Build)**
+
+   - Installs `web/` dependencies via `pnpm install --frozen-lockfile`
+   - Runs `pnpm run build` to guarantee every phase page and MDX component builds cleanly with zero broken syntax.
+
+</Steps>
+
+<Aside type="tip" title="Run the Exact Same Checks Locally Before Pushing">
+  Execute `make ci` in your terminal or configure GoLand to run `golangci-lint` + `go test -race` automatically.
+</Aside>
+
+---
+
+## Files to Study
+
+- `.github/workflows/ci.yml`
+- `.golangci.yml`
+- `Makefile`
+- `internal/note/postgres_repository_test.go`
+
+## Next Production Upgrades to Explore
+
+- Replace demo credentials in `/api/v1/auth/token` with a `users` table (`bcrypt` + `sqlc` + `00002_create_users.sql`) and refresh token rotation.
+- Add OpenTelemetry tracing (`otelecho` + `otelpgx`) exporting spans to Jaeger or Grafana Tempo.
+- Add Prometheus metrics (`/metrics`) with `echo-contrib/echoprometheus`.

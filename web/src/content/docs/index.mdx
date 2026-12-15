@@ -1,0 +1,74 @@
+---
+title: C3 — Go Web Architecture
+description: Learn clean, production-ready Go web architecture phase by phase with Echo v4, Huma v2 (Scalar), echo-jwt/v4, sqlc, PostgreSQL, and safe auto-migrations.
+template: splash
+hero:
+  tagline: Master Separation of Concerns, Layer Separation, DRY, Type-Safe SQL, JWT Auth, and Zero-Downtime Migrations in Go — without reinventing the wheel.
+  actions:
+    - text: Start Phase 1
+      link: /phases/phase-1-layout-config-logging/
+      icon: right-arrow
+    - text: Quick Start
+      link: /getting-started/quickstart/
+      variant: secondary
+    - text: View on GitHub
+      link: https://github.com/tinwritescode/C3
+      icon: external
+      variant: minimal
+---
+
+import { Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+## Rule #0: Don't Reinvent the Wheel
+
+Instead of hand-rolling HTTP routers, JWT parsers, loggers, or raw `rows.Scan` loops, **C3** teaches you how to compose well-maintained, industry-standard Go libraries behind clean seams.
+
+<CardGrid>
+  <Card title="Echo v4 + Huma v2 + Scalar" icon="rocket">
+    One Go struct acts as the single source of truth for request binding, JSON Schema validation, RFC 9457 Problem Details errors, OpenAPI 3.1, and interactive **Scalar** docs at `/docs`.
+  </Card>
+  <Card title="JWT Auth (echo-jwt/v4)" icon="approve-check-circle">
+    `auth.RequireBearerAuth` enforces HS256 JWT validation AND automatically annotates OpenAPI 3.1 `bearerAuth` so you can test protected endpoints live inside Scalar.
+  </Card>
+  <Card title="PostgreSQL + sqlc + goose/v3" icon="seti:db">
+    Compile SQL queries into type-safe Go code with `sqlc`, auto-migrate safely on startup with Postgres advisory locks, and block unsafe `DROP TABLE` migrations in CI.
+  </Card>
+  <Card title="Strict Layer Separation & CI" icon="setting">
+    Domain services have zero HTTP, SQL, or JWT imports. GitHub Actions runs `gofmt`, `go vet`, `golangci-lint`, `sqlc diff`, Safe-Drop guard, and `go test -race` against Postgres 16.
+  </Card>
+</CardGrid>
+
+## Jump Straight Into a Phase
+
+<CardGrid>
+  <LinkCard
+    title="Phase 1 — Layout, Config & Logging"
+    description="cmd/ vs internal/, typed env config (caarlos0/env), prod JWT guard, and Uber Zap."
+    href="/phases/phase-1-layout-config-logging/"
+  />
+  <LinkCard
+    title="Phase 2 — Echo v4, Middleware & Shutdown"
+    description="RequestID, Zap RequestLogger, Panic Recover, CORS, timeouts, and graceful shutdown."
+    href="/phases/phase-2-echo-middleware-shutdown/"
+  />
+  <LinkCard
+    title="Phase 3 — OpenAPI 3.1, Scalar & JWT Auth"
+    description="Huma v2 typed operations, Scalar UI at /docs, echo-jwt/v4, and BearerAuth testing."
+    href="/phases/phase-3-openapi-scalar-jwt/"
+  />
+  <LinkCard
+    title="Phase 4 — Vertical Slices & Type-Safe sqlc"
+    description="Model, Repository seam, sqlc codegen, Postgres adapter, pure Service, and thin Handler."
+    href="/phases/phase-4-vertical-slices-sqlc/"
+  />
+  <LinkCard
+    title="Phase 5 — Postgres & Safe Auto-Migrations"
+    description="Docker Compose, embedded goose/v3 advisory locks, and Deprecate-before-Drop CI guard."
+    href="/phases/phase-5-postgres-safe-migrations/"
+  />
+  <LinkCard
+    title="Phase 6 — Testing, Linting & GitHub Actions CI"
+    description="Unit + integration tests with testify, golangci-lint v2 in GoLand, and automated PR CI."
+    href="/phases/phase-6-testing-linting-ci/"
+  />
+</CardGrid>

@@ -1,0 +1,35 @@
+version: "2"
+sql:
+  - engine: "postgresql"
+    schema: "migrations"
+    queries: "internal/note/sql"
+    gen:
+      go:
+        package: "notesql"
+        out: "internal/note/notesql"
+        sql_package: "pgx/v5"
+        emit_empty_slices: true
+        overrides:
+          - db_type: "uuid"
+            go_type:
+              import: "github.com/google/uuid"
+              type: "UUID"
+          - db_type: "timestamptz"
+            go_type:
+              import: "time"
+              type: "Time"
+
+  - engine: "postgresql"
+    schema: "migrations"
+    queries: "internal/platform/idempotency/sql"
+    gen:
+      go:
+        package: "idemsql"
+        out: "internal/platform/idempotency/idemsql"
+        sql_package: "pgx/v5"
+        emit_empty_slices: true
+        overrides:
+          - db_type: "timestamptz"
+            go_type:
+              import: "time"
+              type: "Time"

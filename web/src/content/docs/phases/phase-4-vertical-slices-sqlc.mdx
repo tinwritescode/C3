@@ -1,0 +1,110 @@
+---
+title: "Phase 4: Vertical Slices & Type-Safe sqlc"
+description: Days 7–9 — Keep domain services 100% pure while compiling raw SQL queries into type-safe pgx/v5 Go code with sqlc.
+---
+
+import { Steps, Aside, Badge } from '@astrojs/starlight/components';
+
+<Badge text="Days 7–9" variant="tip" /> <Badge text="Domain & Persistence" variant="note" />
+
+**Goal:** Build cohesive vertical feature slices where **business logic never imports HTTP, JWT, or database libraries**, and **SQL queries are verified at compile time** using `sqlc`.
+
+---
+
+## Inside a Vertical Slice (`internal/note/`)
+
+| File | Layer | Allowed Imports |
+|---|---|---|
+| `model.go` | Domain Entity & Errors | stdlib + `google/uuid` ONLY |
+| `repository.go` | Consumer-Owned Seam + In-Memory Fake | stdlib + `google/uuid` ONLY |
+| `service.go` | Domain Business Logic | stdlib + `google/uuid` + `zap` ONLY |
+| `sql/queries.sql` | SQL Queries | Pure PostgreSQL SQL |
+| `notesql/*.go` | Generated `sqlc` Code (DO NOT EDIT) | `pgx/v5` + `google/uuid` |
+| `postgres_repository.go` | Persistence Adapter | `pgx/v5` + `notesql` |
+| `handler.go` | HTTP Transport Adapter | `huma/v2` + `httpserver` + `zap` |
+
+---
+
+## Code Walkthrough in C3
+
+<Steps>
+
+1. **Point `sqlc.yaml` Directly at `migrations/` (DRY)**
+
+   Never duplicate your table DDL in a separate `schema.sql`. `sqlc` reads `migrations/*.sql` natively (ignoring `-- +goose Down`) and maps Postgres `uuid` and `timestamptz` straight to `uuid.UUID` and `time.Time`:
+
+   ```yaml title="sqlc.yaml"
+   version: "2"
+   sql:
+     - engine: "postgresql"
+       schema: "migrations"
+       queries: "internal/note/sql"
+       gen:
+         go:
+           package: "notesql"
+           out: "internal/note/notesql"
+           sql_package: "pgx/v5"
+           emit_empty_slices: true
+           overrides:
+             - db_type: "uuid"
+               go_type: { import: "github.com/google/uuid", type: "UUID" }
+             - db_type: "timestamptz"
+               go_type: { import: "time", type: "Time" }
+   ```
+
+2. **Write Clean SQL Queries — Zero Manual `rows.Scan`**
+
+   ```sql title="internal/note/sql/queries.sql"
+   -- name: CreateNote :exec
+   INSERT INTO notes (id, title, body, created_at)
+   VALUES ($1, $2, $3, $4);
+
+   -- name: GetNoteByID :one
+   SELECT id, title, body, created_at FROM notes WHERE id = $1;
+
+   -- name: ListNotes :many
+   SELECT id, title, body, created_at FROM notes ORDER BY created_at ASC, id ASC;
+
+   -- name: DeleteNote :execrows
+   DELETE FROM notes WHERE id = $1;
+   ```
+
+   Run `make sqlc-gen` to generate `internal/note/notesql/`.
+
+3. **Keep `sqlc` Types Inside the Adapter**
+
+   `PostgresRepository` implements `note.Repository`, maps `pgx.ErrNoRows` → `note.ErrNotFound`, and translates `notesql.Note` → domain `note.Note`:
+
+   ```go title="internal/note/postgres_repository.go"
+   func (r *PostgresRepository) GetByID(ctx context.Context, id uuid.UUID) (Note, error) {
+       row, err := r.queries.GetNoteByID(ctx, id)
+       if err != nil {
+           if errors.Is(err, pgx.ErrNoRows) {
+               return Note{}, ErrNotFound
+           }
+           return Note{}, fmt.Errorf("select note %s: %w", id, err)
+       }
+       return toDomainNote(row), nil
+   }
+   ```
+
+   <Aside type="tip" title="Why Map notesql.Note to note.Note?">
+     Keeping `notesql.Note` inside `postgres_repository.go` means your domain and HTTP layers never break when a database column is renamed or deprecated.
+   </Aside>
+
+</Steps>
+
+---
+
+## Files to Study
+
+- `sqlc.yaml`
+- `internal/note/sql/queries.sql` & `internal/note/notesql/queries.sql.go`
+- `internal/note/postgres_repository.go`
+- `internal/note/service.go` & `internal/note/handler.go`
+
+## Hands-On Exercise
+
+1. Add a `-- name: ListNotesPaginated :many` query with `LIMIT $1 OFFSET $2` to `internal/note/sql/queries.sql`.
+2. Run `make sqlc-gen` and `make sqlc-check`.
+3. Wire `limit` and `offset` query tags into `internal/note/handler.go` and inspect the new parameters in Scalar `/docs`.

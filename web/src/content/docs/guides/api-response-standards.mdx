@@ -1,0 +1,175 @@
+---
+title: API Response & Pagination Standards
+description: Industry-standard REST response shapes (default resource, RFC 9457 errors, cursor vs. offset pagination) and why C3 defaults to Cursor (Keyset) pagination.
+---
+
+import { Tabs, TabItem, Aside, Steps, Badge } from '@astrojs/starlight/components';
+
+<Badge text="REST Standard" variant="tip" /> <Badge text="RFC 9457 + Keyset Pagination" variant="note" />
+
+Consistent response contracts make your API predictable for frontend engineers, mobile clients, SDK generators, and OpenAPI docs. C3 follows modern REST guidelines shared by **Stripe**, **Google AIP-158**, **GitHub**, and **RFC 9457**.
+
+---
+
+## 1. The Four Standard Response Shapes
+
+<Tabs>
+  <TabItem label="Single Resource (Default)">
+    Return the resource **directly** at the JSON root and rely on real HTTP status codes (`200 OK`, `201 Created`, `204 No Content`) plus headers (`X-Request-Id`, `Location`).
+
+    ```json title="GET /api/v1/notes/{id} -> 200 OK"
+    {
+      "id": "550e8400-e29b-41d4-a716-446655440000",
+      "title": "Master Go SoC",
+      "body": "Use battle-tested libraries behind clean seams.",
+      "created_at": "2026-12-15T14:00:00Z"
+    }
+    ```
+
+    <Aside type="caution" title="Avoid Legacy { success, code, message, data } Wrappers">
+      Returning `{"success": false, "code": 404, "data": null}` inside HTTP `200 OK` breaks HTTP caches, OpenAPI typed clients, and standard monitoring tools. Only use an outer envelope when returning **extra metadata alongside a collection** (such as pagination cursors or totals).
+    </Aside>
+  </TabItem>
+
+  <TabItem label="Cursor Pagination (Default for Lists)">
+    **C3's default standard for all list endpoints** (`pagination.CursorPage[T]`):
+
+    ```json title="GET /api/v1/notes?limit=2 -> 200 OK"
+    {
+      "items": [
+        {
+          "id": "550e8400-e29b-41d4-a716-446655440000",
+          "title": "First Note",
+          "body": "...",
+          "created_at": "2026-12-15T14:00:00Z"
+        },
+        {
+          "id": "660e8400-e29b-41d4-a716-446655440001",
+          "title": "Second Note",
+          "body": "...",
+          "created_at": "2026-12-15T14:00:01Z"
+        }
+      ],
+      "next_cursor": "eyJjIjoiMjAyNi0xMi0xNVQxNDowMDowMVoiLCJpIjoiNjYwZTg0MDAtZTI5Yi00MWQ0LWE3MTYtNDQ2NjU1NDQwMDAxIn0",
+      "has_more": true,
+      "limit": 2
+    }
+    ```
+
+    Pass `next_cursor` back as `?limit=2&cursor=<next_cursor>` until `has_more` is `false` (and `next_cursor` is omitted). When `has_more` is `true`, C3 also emits the standard **RFC 8288 Web Linking** header: `Link: </api/v1/notes?limit=2&cursor=...>; rel="next"`.
+  </TabItem>
+
+  <TabItem label="Offset Pagination (Admin Tables Only)">
+    Provided via `pagination.OffsetPage[T]` for small, bounded admin tables where the UI explicitly requires clickable page numbers (`1, 2, 3 ... N`) and a total count:
+
+    ```json title="GET /api/v1/admin/users?page=1&limit=20 -> 200 OK"
+    {
+      "items": [
+        { "id": "...", "email": "alice@example.com" }
+      ],
+      "page": 1,
+      "limit": 20,
+      "total_items": 42,
+      "total_pages": 3,
+      "has_more": true
+    }
+    ```
+  </TabItem>
+
+  <TabItem label="Error (RFC 9457 Problem Details)">
+    Every `4xx` / `5xx` error uses standard `application/problem+json` (automatically produced by Huma v2 and `httpserver.NewErrorHandler`):
+
+    ```json title="GET /api/v1/notes?cursor=bad!!! -> 400 Bad Request"
+    {
+      "title": "Bad Request",
+      "status": 400,
+      "detail": "invalid pagination cursor"
+    }
+    ```
+
+    Validation errors return `422 Unprocessable Entity` with field-level `errors[]`, and `500` errors **always mask internal causes** from clients while logging the full error to Uber Zap.
+  </TabItem>
+</Tabs>
+
+---
+
+## 2. Cursor vs. Offset Pagination: Which Should Be Your Default?
+
+| Criterion | Cursor (Keyset) Pagination (**Default**) | Offset Pagination (`page` / `limit`) |
+|---|---|---|
+| **DB Performance at Scale** | **`O(1)` B-tree index seek** — page 1 and page 100,000 take the same time | **`O(N)` scan & discard** — `OFFSET 100000` forces Postgres to read and throw away 100k rows |
+| **Data Consistency on Writes** | **Zero duplicates or skipped rows** when new items are inserted while paging | **Drifts immediately** — inserting 1 new item shifts every page, causing duplicate items |
+| **Extra `COUNT(*)` Cost** | **None** — uses the `LIMIT N+1` trick to compute `has_more` | Requires a separate `SELECT COUNT(*)` query on every request |
+| **Jump to Page #7** | Not supported (sequential next/prev only) | Supported (`?page=7`) |
+| **Best Use Cases** | Public APIs, feeds, notes, chat messages, orders, audit logs, infinite scroll, mobile apps | Small internal admin tables (`< 10k` rows) with numbered paginators |
+
+<Aside type="tip" title="The Rule in C3">
+  **Default to Cursor Pagination (`pagination.CursorPage[T]`)** for every new list endpoint. Reach for `pagination.OffsetPage[T]` only when a product spec explicitly requires arbitrary page-number jumping on a small dataset.
+</Aside>
+
+---
+
+## 3. How Cursor Pagination Is Implemented in C3 (DRY + `sqlc`)
+
+<Steps>
+
+1. **Reusable Generic Envelope & Opaque Cursor (`internal/platform/pagination`)**
+
+   Cursors encode a deterministic tie-breaking tuple `(created_at, id)` as **opaque base64url JSON** so clients never parse or depend on your sort columns:
+
+   ```go title="internal/platform/pagination/pagination.go"
+   type CursorPage[T any] struct {
+       Items      []T    `json:"items" doc:"Items in the current page"`
+       NextCursor string `json:"next_cursor,omitempty" doc:"Opaque cursor to pass as ?cursor=... to fetch the next page"`
+       HasMore    bool   `json:"has_more" doc:"True when at least one additional page exists"`
+       Limit      int    `json:"limit" doc:"Effective page size applied to this request"`
+   }
+   ```
+
+   `pagination.NewCursorPage(rows, limit, encode)` implements the **`limit + 1` trick** once for every feature slice: fetch `limit + 1` rows; if `len(rows) > limit`, trim the extra row, set `has_more = true`, and encode the last returned item as `next_cursor`.
+
+2. **Index-Backed Keyset SQL Query (`internal/note/sql/queries.sql`)**
+
+   PostgreSQL's row-value comparison `(created_at, id) > ($1, $2)` performs a single B-tree index range scan against `idx_notes_created_at ON notes (created_at, id)`:
+
+   ```sql title="internal/note/sql/queries.sql"
+   -- name: ListNotesFirstPage :many
+   SELECT id, title, body, created_at
+   FROM notes
+   ORDER BY created_at ASC, id ASC
+   LIMIT sqlc.arg(page_limit);
+
+   -- name: ListNotesAfterCursor :many
+   SELECT id, title, body, created_at
+   FROM notes
+   WHERE (created_at, id) > (sqlc.arg(cursor_created_at)::timestamptz, sqlc.arg(cursor_id)::uuid)
+   ORDER BY created_at ASC, id ASC
+   LIMIT sqlc.arg(page_limit);
+   ```
+
+3. **Zero-Boilerplate OpenAPI 3.1 Parameters (`internal/note/handler.go`)**
+
+   Huma v2 exposes `limit` (clamped `1..100`, default `20`) and `cursor` automatically in **Scalar `/docs`**:
+
+   ```go title="internal/note/handler.go"
+   type listNotesInput struct {
+       Limit  int    `query:"limit" default:"20" minimum:"1" maximum:"100" doc:"Maximum number of notes to return per page (1-100)"`
+       Cursor string `query:"cursor" doc:"Opaque next_cursor token returned by the previous page"`
+   }
+
+   type listNotesOutput struct {
+       Body pagination.CursorPage[Note]
+   }
+   ```
+
+</Steps>
+
+---
+
+## 4. Try It Live Against C3
+
+1. Open **Scalar API Reference** (in the sidebar) and call `POST /api/v1/auth/token` with `demo` / `demo1234`.
+2. Paste `access_token` into **`bearerAuth`**.
+3. Create 3 notes with `POST /api/v1/notes`.
+4. Call `GET /api/v1/notes?limit=2` → inspect `items`, `has_more: true`, and `next_cursor`.
+5. Call `GET /api/v1/notes?limit=2&cursor=<next_cursor>` → observe the remaining note and `has_more: false`.

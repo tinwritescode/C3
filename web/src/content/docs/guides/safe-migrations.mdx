@@ -1,0 +1,63 @@
+---
+title: Safe Schema Migrations (Deprecate-before-Drop)
+description: Zero-downtime Expand–Contract policy enforced automatically by C3's Go tests and GitHub Actions CI.
+---
+
+import { Steps, Aside } from '@astrojs/starlight/components';
+
+**Golden Rule:** Never `DROP TABLE` or `DROP COLUMN` in the same release that removes application code referencing it.
+
+<Aside type="danger" title="Why Immediate Drops Break Production">
+  During rolling deployments (Kubernetes, ECS, blue/green), old containers from Release N-1 continue executing queries against the database while Release N boots and runs migrations. Dropping a table or column immediately crashes Release N-1 traffic and makes rollbacks impossible.
+</Aside>
+
+---
+
+## The Two-Phase Workflow
+
+<Steps>
+
+1. **Release N — Remove Go Code & Mark Deprecated (Keep Schema Intact)**
+
+   - Delete all Go reads, writes, and `sqlc` queries referencing the obsolete table or column.
+   - Add a migration that annotates the object in PostgreSQL **without dropping it**:
+
+   ```sql title="migrations/00002_deprecate_legacy_column.sql"
+   -- +goose Up
+   COMMENT ON COLUMN notes.legacy_tag IS
+       'DEPRECATED in 00002 (2026-12-15): unused by Go code; safe to drop after Release N is rolled out to all envs.';
+
+   -- +goose Down
+   COMMENT ON COLUMN notes.legacy_tag IS NULL;
+   ```
+
+   - Record the table/column in `migrations/DEPRECATED.md` with version, date, and target cleanup release.
+
+2. **Verify All Environments Are Running Release N**
+
+   Confirm staging and production are stably serving Release N with zero remaining Release N-1 instances and no rollback needed.
+
+3. **Release N+1 — Drop Physically With Explicit Safe-Drop Marker**
+
+   Add a dedicated cleanup migration referencing the earlier deprecation version:
+
+   ```sql title="migrations/00003_drop_legacy_column.sql"
+   -- +goose Up
+   -- safe-drop: deprecated-in=00002 confirmed-unused-in-all-envs
+   ALTER TABLE notes DROP COLUMN IF EXISTS legacy_tag;
+
+   -- +goose Down
+   ALTER TABLE notes ADD COLUMN IF NOT EXISTS legacy_tag TEXT NOT NULL DEFAULT '';
+   ```
+
+</Steps>
+
+---
+
+## How the Automated CI Guard Works
+
+`internal/platform/database/migration_guard.go` scans every `-- +goose Up` section in `migrations/*.sql` during `go test ./...` and `.github/workflows/ci.yml`:
+
+- Blocks any `DROP TABLE` or `ALTER TABLE ... DROP COLUMN` that lacks a `-- safe-drop: deprecated-in=<version> confirmed-unused-in-all-envs` header.
+- Verifies that `<version>` actually exists as an **earlier** migration file in `migrations/`.
+- Allows `-- +goose Down` to contain `DROP TABLE` for local development rollbacks only.
