@@ -55,6 +55,23 @@ func TestPostgresRepositoryIntegration(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, created.ID, got.ID)
 	assert.Equal(t, "PostgreSQL Integration", got.Title)
+	assert.Equal(t, int32(1), got.Version)
+
+	updated, err := svc.Update(ctx, note.UpdateInput{
+		ID:      created.ID,
+		Title:   "PostgreSQL Updated",
+		Body:    "Optimistic lock succeeded",
+		Version: 1,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, int32(2), updated.Version)
+
+	_, err = svc.Update(ctx, note.UpdateInput{
+		ID:      created.ID,
+		Title:   "Stale Update",
+		Version: 1,
+	})
+	require.ErrorIs(t, err, note.ErrConflict)
 
 	created2, err := svc.Create(ctx, note.CreateInput{
 		Title: "PostgreSQL Cursor Page 2",

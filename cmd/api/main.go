@@ -19,6 +19,7 @@ import (
 	"github.com/tinwritescode/C3/internal/platform/auth"
 	"github.com/tinwritescode/C3/internal/platform/database"
 	"github.com/tinwritescode/C3/internal/platform/httpserver"
+	"github.com/tinwritescode/C3/internal/platform/idempotency"
 	"github.com/tinwritescode/C3/internal/platform/logger"
 	"github.com/tinwritescode/C3/migrations"
 )
@@ -70,8 +71,12 @@ func run() error {
 	srv := httpserver.New(cfg, log)
 	auth.RegisterRoutes(srv.API(), tokenManager, cfg)
 
-	// 5. Wire protected vertical feature slice: PostgresRepository (sqlc) -> Service -> Handler.
+	// 5. Wire protected vertical feature slice: PostgresRepository (sqlc) -> Service -> Handler,
+	//    with PostgreSQL-backed Idempotency-Key deduplication on POST mutations.
 	protectedAPI := auth.RequireBearerAuth(srv.API(), tokenManager)
+	idempotencyStore := idempotency.NewPostgresStore(pool)
+	protectedAPI.UseMiddleware(idempotency.Middleware(srv.API(), idempotencyStore, cfg.IdempotencyTTL, log.Named("idempotency")))
+
 	noteRepo := note.NewPostgresRepository(pool)
 	noteService := note.NewService(noteRepo, log.Named("note"))
 	noteHandler := note.NewHandler(noteService, log.Named("note.http"))

@@ -18,3 +18,18 @@ sql:
             go_type:
               import: "time"
               type: "Time"
+
+  - engine: "postgresql"
+    schema: "migrations"
+    queries: "internal/platform/idempotency/sql"
+    gen:
+      go:
+        package: "idemsql"
+        out: "internal/platform/idempotency/idemsql"
+        sql_package: "pgx/v5"
+        emit_empty_slices: true
+        overrides:
+          - db_type: "timestamptz"
+            go_type:
+              import: "time"
+              type: "Time"

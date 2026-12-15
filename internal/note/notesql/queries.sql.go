@@ -13,8 +13,8 @@ import (
 )
 
 const createNote = `-- name: CreateNote :exec
-INSERT INTO notes (id, title, body, created_at)
-VALUES ($1, $2, $3, $4)
+INSERT INTO notes (id, title, body, created_at, version, updated_at)
+VALUES ($1, $2, $3, $4, $5, $6)
 `
 
 type CreateNoteParams struct {
@@ -22,6 +22,8 @@ type CreateNoteParams struct {
 	Title     string
 	Body      string
 	CreatedAt time.Time
+	Version   int32
+	UpdatedAt time.Time
 }
 
 func (q *Queries) CreateNote(ctx context.Context, arg CreateNoteParams) error {
@@ -30,6 +32,8 @@ func (q *Queries) CreateNote(ctx context.Context, arg CreateNoteParams) error {
 		arg.Title,
 		arg.Body,
 		arg.CreatedAt,
+		arg.Version,
+		arg.UpdatedAt,
 	)
 	return err
 }
@@ -48,7 +52,7 @@ func (q *Queries) DeleteNote(ctx context.Context, id uuid.UUID) (int64, error) {
 }
 
 const getNoteByID = `-- name: GetNoteByID :one
-SELECT id, title, body, created_at
+SELECT id, title, body, created_at, version, updated_at
 FROM notes
 WHERE id = $1
 `
@@ -61,12 +65,14 @@ func (q *Queries) GetNoteByID(ctx context.Context, id uuid.UUID) (Note, error) {
 		&i.Title,
 		&i.Body,
 		&i.CreatedAt,
+		&i.Version,
+		&i.UpdatedAt,
 	)
 	return i, err
 }
 
 const listNotesAfterCursor = `-- name: ListNotesAfterCursor :many
-SELECT id, title, body, created_at
+SELECT id, title, body, created_at, version, updated_at
 FROM notes
 WHERE (created_at, id) > ($1::timestamptz, $2::uuid)
 ORDER BY created_at ASC, id ASC
@@ -93,6 +99,8 @@ func (q *Queries) ListNotesAfterCursor(ctx context.Context, arg ListNotesAfterCu
 			&i.Title,
 			&i.Body,
 			&i.CreatedAt,
+			&i.Version,
+			&i.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -105,7 +113,7 @@ func (q *Queries) ListNotesAfterCursor(ctx context.Context, arg ListNotesAfterCu
 }
 
 const listNotesFirstPage = `-- name: ListNotesFirstPage :many
-SELECT id, title, body, created_at
+SELECT id, title, body, created_at, version, updated_at
 FROM notes
 ORDER BY created_at ASC, id ASC
 LIMIT $1
@@ -125,6 +133,8 @@ func (q *Queries) ListNotesFirstPage(ctx context.Context, pageLimit int32) ([]No
 			&i.Title,
 			&i.Body,
 			&i.CreatedAt,
+			&i.Version,
+			&i.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -134,4 +144,53 @@ func (q *Queries) ListNotesFirstPage(ctx context.Context, pageLimit int32) ([]No
 		return nil, err
 	}
 	return items, nil
+}
+
+const noteExists = `-- name: NoteExists :one
+SELECT EXISTS(SELECT 1 FROM notes WHERE id = $1)
+`
+
+func (q *Queries) NoteExists(ctx context.Context, id uuid.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, noteExists, id)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
+const updateNoteOptimistic = `-- name: UpdateNoteOptimistic :one
+UPDATE notes
+SET title = $1,
+    body = $2,
+    version = version + 1,
+    updated_at = $3
+WHERE id = $4 AND version = $5
+RETURNING id, title, body, created_at, version, updated_at
+`
+
+type UpdateNoteOptimisticParams struct {
+	Title           string
+	Body            string
+	UpdatedAt       time.Time
+	ID              uuid.UUID
+	ExpectedVersion int32
+}
+
+func (q *Queries) UpdateNoteOptimistic(ctx context.Context, arg UpdateNoteOptimisticParams) (Note, error) {
+	row := q.db.QueryRow(ctx, updateNoteOptimistic,
+		arg.Title,
+		arg.Body,
+		arg.UpdatedAt,
+		arg.ID,
+		arg.ExpectedVersion,
+	)
+	var i Note
+	err := row.Scan(
+		&i.ID,
+		&i.Title,
+		&i.Body,
+		&i.CreatedAt,
+		&i.Version,
+		&i.UpdatedAt,
+	)
+	return i, err
 }

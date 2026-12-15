@@ -10,9 +10,25 @@ import (
 	"github.com/google/uuid"
 )
 
+type IdempotencyKey struct {
+	PrincipalID  string
+	Key          string
+	Method       string
+	Path         string
+	RequestHash  string
+	Status       string
+	ResponseCode int32
+	ResponseBody []byte
+	ContentType  string
+	CreatedAt    time.Time
+	ExpiresAt    time.Time
+}
+
 type Note struct {
 	ID        uuid.UUID
 	Title     string
 	Body      string
 	CreatedAt time.Time
+	Version   int32
+	UpdatedAt time.Time
 }

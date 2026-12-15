@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"strings"
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/danielgtaylor/huma/v2/adapters/humaecho"
@@ -89,8 +90,23 @@ func New(cfg config.Config, log *zap.Logger) *Server {
 	e.Use(echomw.CORSWithConfig(echomw.CORSConfig{
 		AllowOrigins: cfg.CORSAllowOrigins,
 		AllowMethods: []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions},
-		AllowHeaders: []string{echo.HeaderAccept, echo.HeaderAuthorization, echo.HeaderContentType, echo.HeaderXRequestID},
+		AllowHeaders: []string{echo.HeaderAccept, echo.HeaderAuthorization, echo.HeaderContentType, echo.HeaderXRequestID, "Idempotency-Key"},
 	}))
+
+	// General API rate limit (skips health & docs endpoints).
+	if cfg.RateLimitRPS > 0 {
+		e.Use(NewRateLimiter(cfg.RateLimitRPS, cfg.RateLimitBurst, func(c echo.Context) bool {
+			p := c.Request().URL.Path
+			return p == "/healthz" || p == "/docs" || strings.HasPrefix(p, "/openapi")
+		}))
+	}
+
+	// Stricter rate limit dedicated to credential login endpoint (/api/v1/auth/token).
+	if cfg.AuthRateLimitRPS > 0 {
+		e.Use(NewRateLimiter(cfg.AuthRateLimitRPS, cfg.AuthRateLimitBurst, func(c echo.Context) bool {
+			return c.Request().URL.Path != "/api/v1/auth/token"
+		}))
+	}
 
 	if cfg.RequestTimeout > 0 {
 		e.Use(echomw.ContextTimeoutWithConfig(echomw.ContextTimeoutConfig{

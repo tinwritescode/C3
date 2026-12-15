@@ -17,16 +17,21 @@ const DefaultJWTSecret = "dev-only-change-me-in-production-32bytes"
 
 // Config holds all runtime settings for the HTTP service, JWT auth, and PostgreSQL pool.
 type Config struct {
-	AppEnv           string        `env:"APP_ENV" envDefault:"development"`
-	Addr             string        `env:"ADDR" envDefault:":8080"`
-	Port             string        `env:"PORT"`
-	BodyLimit        string        `env:"BODY_LIMIT" envDefault:"1M"`
-	CORSAllowOrigins []string      `env:"CORS_ALLOW_ORIGINS" envSeparator:"," envDefault:"*"`
-	ReadTimeout      time.Duration `env:"READ_TIMEOUT" envDefault:"10s"`
-	WriteTimeout     time.Duration `env:"WRITE_TIMEOUT" envDefault:"30s"`
-	IdleTimeout      time.Duration `env:"IDLE_TIMEOUT" envDefault:"60s"`
-	RequestTimeout   time.Duration `env:"REQUEST_TIMEOUT" envDefault:"15s"`
-	ShutdownTimeout  time.Duration `env:"SHUTDOWN_TIMEOUT" envDefault:"10s"`
+	AppEnv             string        `env:"APP_ENV" envDefault:"development"`
+	Addr               string        `env:"ADDR" envDefault:":8080"`
+	Port               string        `env:"PORT"`
+	BodyLimit          string        `env:"BODY_LIMIT" envDefault:"1M"`
+	CORSAllowOrigins   []string      `env:"CORS_ALLOW_ORIGINS" envSeparator:"," envDefault:"*"`
+	ReadTimeout        time.Duration `env:"READ_TIMEOUT" envDefault:"10s"`
+	WriteTimeout       time.Duration `env:"WRITE_TIMEOUT" envDefault:"30s"`
+	IdleTimeout        time.Duration `env:"IDLE_TIMEOUT" envDefault:"60s"`
+	RequestTimeout     time.Duration `env:"REQUEST_TIMEOUT" envDefault:"15s"`
+	ShutdownTimeout    time.Duration `env:"SHUTDOWN_TIMEOUT" envDefault:"10s"`
+	RateLimitRPS       float64       `env:"RATE_LIMIT_RPS" envDefault:"20"`
+	RateLimitBurst     int           `env:"RATE_LIMIT_BURST" envDefault:"40"`
+	AuthRateLimitRPS   float64       `env:"AUTH_RATE_LIMIT_RPS" envDefault:"2"`
+	AuthRateLimitBurst int           `env:"AUTH_RATE_LIMIT_BURST" envDefault:"5"`
+	IdempotencyTTL     time.Duration `env:"IDEMPOTENCY_TTL" envDefault:"24h"`
 
 	// JWT authentication settings (echo-jwt/v4 + golang-jwt/jwt/v5).
 	JWTSecret        string        `env:"JWT_SECRET" envDefault:"dev-only-change-me-in-production-32bytes"`

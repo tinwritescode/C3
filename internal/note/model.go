@@ -20,8 +20,10 @@ import (
 // Domain sentinel errors — transport-agnostic so HTTP, gRPC, or CLI adapters
 // each map them to their own protocol error codes.
 var (
-	ErrNotFound     = errors.New("note not found")
-	ErrInvalidTitle = errors.New("note title must be between 1 and 120 characters")
+	ErrNotFound       = errors.New("note not found")
+	ErrInvalidTitle   = errors.New("note title must be between 1 and 120 characters")
+	ErrInvalidVersion = errors.New("note version must be at least 1")
+	ErrConflict       = errors.New("note was modified concurrently; refresh and retry")
 )
 
 // Note is the core domain entity.
@@ -29,13 +31,23 @@ type Note struct {
 	ID        uuid.UUID `json:"id"`
 	Title     string    `json:"title"`
 	Body      string    `json:"body"`
+	Version   int32     `json:"version"`
 	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 // CreateInput captures validated domain inputs for creating a Note.
 type CreateInput struct {
 	Title string
 	Body  string
+}
+
+// UpdateInput captures validated domain inputs for optimistically updating a Note.
+type UpdateInput struct {
+	ID      uuid.UUID
+	Title   string
+	Body    string
+	Version int32
 }
 
 // ListQuery specifies keyset pagination parameters passed to Repository.List.

@@ -29,10 +29,29 @@ func TestServiceLifecycle(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, "Use Battle-Tested Libraries", created.Title)
+	assert.Equal(t, int32(1), created.Version)
 
 	got, err := svc.Get(ctx, created.ID)
 	require.NoError(t, err)
 	assert.Equal(t, created.ID, got.ID)
+
+	updated, err := svc.Update(ctx, note.UpdateInput{
+		ID:      created.ID,
+		Title:   "Updated Title",
+		Body:    "Updated Body",
+		Version: 1,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, int32(2), updated.Version)
+	assert.Equal(t, "Updated Title", updated.Title)
+
+	// Stale version fails with ErrConflict (optimistic locking).
+	_, err = svc.Update(ctx, note.UpdateInput{
+		ID:      created.ID,
+		Title:   "Stale Write",
+		Version: 1,
+	})
+	require.ErrorIs(t, err, note.ErrConflict)
 
 	page, err := svc.List(ctx, 20, "")
 	require.NoError(t, err)

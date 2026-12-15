@@ -17,6 +17,7 @@ import (
 	"github.com/tinwritescode/C3/internal/note"
 	"github.com/tinwritescode/C3/internal/platform/auth"
 	"github.com/tinwritescode/C3/internal/platform/httpserver"
+	"github.com/tinwritescode/C3/internal/platform/idempotency"
 	"github.com/tinwritescode/C3/internal/platform/pagination"
 )
 
@@ -37,6 +38,7 @@ func newTestServer(t *testing.T) (*httpserver.Server, string) {
 
 	srv := httpserver.New(cfg, zap.NewNop())
 	protectedAPI := auth.RequireBearerAuth(srv.API(), tm)
+	protectedAPI.UseMiddleware(idempotency.Middleware(srv.API(), idempotency.NewMemoryStore(), time.Hour, zap.NewNop()))
 	repo := note.NewMemoryRepository()
 	svc := note.NewService(repo, zap.NewNop())
 	handler := note.NewHandler(svc, zap.NewNop())
@@ -79,11 +81,12 @@ func TestNotesHTTPCRUDAndOpenAPISpec(t *testing.T) {
 	srv.Handler().ServeHTTP(badRec, badReq)
 	require.Equal(t, http.StatusUnprocessableEntity, badRec.Code)
 
-	// 3. Create note -> 201
+	// 3. Create note with Idempotency-Key -> 201, replay returns identical ID
 	createReq := httptest.NewRequest(http.MethodPost, "/api/v1/notes",
 		bytes.NewBufferString(`{"title":"Architecture","body":"Echo + Huma + Scalar + JWT + sqlc"}`))
 	createReq.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 	createReq.Header.Set(echo.HeaderAuthorization, authHeader)
+	createReq.Header.Set(idempotency.HeaderName, "note-create-key-1")
 	createRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(createRec, createReq)
 	require.Equal(t, http.StatusCreated, createRec.Code)
@@ -91,6 +94,43 @@ func TestNotesHTTPCRUDAndOpenAPISpec(t *testing.T) {
 	var created note.Note
 	require.NoError(t, json.Unmarshal(createRec.Body.Bytes(), &created))
 	assert.Equal(t, "Architecture", created.Title)
+	assert.Equal(t, int32(1), created.Version)
+
+	replayReq := httptest.NewRequest(http.MethodPost, "/api/v1/notes",
+		bytes.NewBufferString(`{"title":"Architecture","body":"Echo + Huma + Scalar + JWT + sqlc"}`))
+	replayReq.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	replayReq.Header.Set(echo.HeaderAuthorization, authHeader)
+	replayReq.Header.Set(idempotency.HeaderName, "note-create-key-1")
+	replayRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(replayRec, replayReq)
+	require.Equal(t, http.StatusCreated, replayRec.Code)
+	assert.Equal(t, "true", replayRec.Header().Get(idempotency.ReplayedHeader))
+
+	var replayed note.Note
+	require.NoError(t, json.Unmarshal(replayRec.Body.Bytes(), &replayed))
+	assert.Equal(t, created.ID, replayed.ID)
+
+	// 3b. PATCH note with current version=1 -> 200 (version=2), stale version=1 -> 409 Conflict
+	patchReq := httptest.NewRequest(http.MethodPatch, "/api/v1/notes/"+created.ID.String(),
+		bytes.NewBufferString(`{"title":"Architecture v2","body":"Updated safely","version":1}`))
+	patchReq.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	patchReq.Header.Set(echo.HeaderAuthorization, authHeader)
+	patchRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(patchRec, patchReq)
+	require.Equal(t, http.StatusOK, patchRec.Code)
+
+	var updated note.Note
+	require.NoError(t, json.Unmarshal(patchRec.Body.Bytes(), &updated))
+	assert.Equal(t, int32(2), updated.Version)
+	assert.Equal(t, "Architecture v2", updated.Title)
+
+	staleReq := httptest.NewRequest(http.MethodPatch, "/api/v1/notes/"+created.ID.String(),
+		bytes.NewBufferString(`{"title":"Stale overwrite","version":1}`))
+	staleReq.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	staleReq.Header.Set(echo.HeaderAuthorization, authHeader)
+	staleRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(staleRec, staleReq)
+	require.Equal(t, http.StatusConflict, staleRec.Code)
 
 	// 4. Get note -> 200
 	getReq := httptest.NewRequest(http.MethodGet, "/api/v1/notes/"+created.ID.String(), nil)

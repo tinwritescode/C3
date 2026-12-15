@@ -38,11 +38,14 @@ func (s *Service) Create(ctx context.Context, input CreateInput) (Note, error) {
 		return Note{}, ErrInvalidTitle
 	}
 
+	now := s.now()
 	n := Note{
 		ID:        uuid.New(),
 		Title:     title,
 		Body:      strings.TrimSpace(input.Body),
-		CreatedAt: s.now(),
+		Version:   1,
+		CreatedAt: now,
+		UpdatedAt: now,
 	}
 
 	if err := s.repo.Create(ctx, n); err != nil {
@@ -83,6 +86,33 @@ func (s *Service) List(ctx context.Context, limit int, rawCursor string) (pagina
 	return pagination.NewCursorPage(rows, clamped, func(n Note) string {
 		return pagination.EncodeCursor(n.CreatedAt, n.ID)
 	}), nil
+}
+
+// Update validates input and performs an optimistic-locked update requiring a matching version.
+func (s *Service) Update(ctx context.Context, input UpdateInput) (Note, error) {
+	title := strings.TrimSpace(input.Title)
+	if len(title) == 0 || len(title) > 120 {
+		return Note{}, ErrInvalidTitle
+	}
+	if input.Version < 1 {
+		return Note{}, ErrInvalidVersion
+	}
+
+	updated, err := s.repo.Update(ctx, UpdateInput{
+		ID:      input.ID,
+		Title:   title,
+		Body:    strings.TrimSpace(input.Body),
+		Version: input.Version,
+	}, s.now())
+	if err != nil {
+		return Note{}, err
+	}
+
+	s.log.Info("note updated",
+		zap.String("note_id", updated.ID.String()),
+		zap.Int32("version", updated.Version),
+	)
+	return updated, nil
 }
 
 // Delete removes a note by its UUID.

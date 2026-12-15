@@ -4,6 +4,7 @@ import (
 	"context"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -15,6 +16,7 @@ type Repository interface {
 	Create(ctx context.Context, n Note) error
 	GetByID(ctx context.Context, id uuid.UUID) (Note, error)
 	List(ctx context.Context, query ListQuery) ([]Note, error)
+	Update(ctx context.Context, input UpdateInput, updatedAt time.Time) (Note, error)
 	Delete(ctx context.Context, id uuid.UUID) error
 }
 
@@ -89,6 +91,30 @@ func (r *MemoryRepository) List(ctx context.Context, query ListQuery) ([]Note, e
 		all = all[:query.FetchLimit]
 	}
 	return all, nil
+}
+
+// Update applies an optimistic-locked update, returning ErrConflict on stale version.
+func (r *MemoryRepository) Update(ctx context.Context, input UpdateInput, updatedAt time.Time) (Note, error) {
+	if err := ctx.Err(); err != nil {
+		return Note{}, err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	existing, ok := r.items[input.ID]
+	if !ok {
+		return Note{}, ErrNotFound
+	}
+	if existing.Version != input.Version {
+		return Note{}, ErrConflict
+	}
+
+	existing.Title = input.Title
+	existing.Body = input.Body
+	existing.Version++
+	existing.UpdatedAt = updatedAt
+	r.items[input.ID] = existing
+	return existing, nil
 }
 
 // Delete removes a note by UUID or returns ErrNotFound.

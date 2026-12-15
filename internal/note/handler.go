@@ -67,6 +67,15 @@ func (h *Handler) RegisterRoutes(api huma.API) {
 	}, h.get)
 
 	huma.Register(group, huma.Operation{
+		OperationID: "update-note",
+		Method:      http.MethodPatch,
+		Path:        "/{id}",
+		Summary:     "Update a note (optimistic locking)",
+		Description: "Updates a note only when `version` matches the current stored version; returns 409 Conflict on concurrent modification.",
+		Tags:        []string{"Notes"},
+	}, h.update)
+
+	huma.Register(group, huma.Operation{
 		OperationID:   "delete-note",
 		Method:        http.MethodDelete,
 		Path:          "/{id}",
@@ -78,9 +87,19 @@ func (h *Handler) RegisterRoutes(api huma.API) {
 }
 
 type createNoteInput struct {
-	Body struct {
+	IdempotencyKey string `header:"Idempotency-Key" maxLength:"128" example:"9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d" doc:"Optional idempotency key so retried POST requests only create the note once"`
+	Body           struct {
 		Title string `json:"title" minLength:"1" maxLength:"120" required:"true" example:"Master Go SoC" doc:"Short title of the note"`
 		Body  string `json:"body,omitempty" maxLength:"5000" example:"Use battle-tested libraries behind clean seams." doc:"Optional markdown or text body"`
+	}
+}
+
+type updateNoteInput struct {
+	ID   string `path:"id" format:"uuid" example:"550e8400-e29b-41d4-a716-446655440000" doc:"Note UUID"`
+	Body struct {
+		Title   string `json:"title" minLength:"1" maxLength:"120" required:"true" example:"Updated Title" doc:"New title for the note"`
+		Body    string `json:"body,omitempty" maxLength:"5000" example:"Updated body content." doc:"New body content"`
+		Version int32  `json:"version" minimum:"1" required:"true" example:"1" doc:"Expected current version for optimistic concurrency control"`
 	}
 }
 
@@ -133,6 +152,24 @@ func (h *Handler) get(ctx context.Context, input *noteIDInput) (*noteOutput, err
 	return &noteOutput{Body: n}, nil
 }
 
+func (h *Handler) update(ctx context.Context, input *updateNoteInput) (*noteOutput, error) {
+	id, err := uuid.Parse(input.ID)
+	if err != nil {
+		return nil, huma.Error400BadRequest("id must be a valid UUID")
+	}
+
+	updated, err := h.service.Update(ctx, UpdateInput{
+		ID:      id,
+		Title:   input.Body.Title,
+		Body:    input.Body.Body,
+		Version: input.Body.Version,
+	})
+	if err != nil {
+		return nil, h.mapDomainError(err)
+	}
+	return &noteOutput{Body: updated}, nil
+}
+
 func (h *Handler) delete(ctx context.Context, input *noteIDInput) (*struct{}, error) {
 	id, err := uuid.Parse(input.ID)
 	if err != nil {
@@ -151,8 +188,10 @@ func (h *Handler) mapDomainError(err error) error {
 	switch {
 	case errors.Is(err, ErrNotFound):
 		return huma.Error404NotFound(err.Error())
-	case errors.Is(err, ErrInvalidTitle):
+	case errors.Is(err, ErrInvalidTitle), errors.Is(err, ErrInvalidVersion):
 		return huma.Error422UnprocessableEntity(err.Error())
+	case errors.Is(err, ErrConflict):
+		return huma.Error409Conflict(err.Error())
 	case errors.Is(err, pagination.ErrInvalidCursor):
 		return huma.Error400BadRequest(err.Error())
 	default:

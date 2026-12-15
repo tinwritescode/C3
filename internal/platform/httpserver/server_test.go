@@ -175,3 +175,64 @@ func TestServerGracefulShutdown(t *testing.T) {
 		t.Fatal("timed out waiting for graceful shutdown")
 	}
 }
+
+func TestServerRateLimitingAPIAndAuth(t *testing.T) {
+	cfg := testConfig()
+	cfg.RateLimitRPS = 1
+	cfg.RateLimitBurst = 2
+	cfg.AuthRateLimitRPS = 0.5
+	cfg.AuthRateLimitBurst = 1
+
+	srv := httpserver.New(cfg, zap.NewNop())
+	huma.Register(srv.API(), huma.Operation{
+		OperationID: "ping-api",
+		Method:      http.MethodGet,
+		Path:        "/api/v1/ping",
+	}, func(_ context.Context, _ *struct{}) (*struct{}, error) {
+		return nil, nil
+	})
+	huma.Register(srv.API(), huma.Operation{
+		OperationID: "mock-token",
+		Method:      http.MethodPost,
+		Path:        "/api/v1/auth/token",
+	}, func(_ context.Context, _ *struct{}) (*struct{}, error) {
+		return nil, nil
+	})
+
+	// 1. Auth token endpoint allows burst=1, 2nd immediate request -> 429 + Retry-After + Problem Details.
+	req1 := httptest.NewRequest(http.MethodPost, "/api/v1/auth/token", nil)
+	req1.RemoteAddr = "203.0.113.10:1234"
+	rec1 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec1, req1)
+	require.Equal(t, http.StatusNoContent, rec1.Code)
+
+	req2 := httptest.NewRequest(http.MethodPost, "/api/v1/auth/token", nil)
+	req2.RemoteAddr = "203.0.113.10:1234"
+	rec2 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec2, req2)
+	require.Equal(t, http.StatusTooManyRequests, rec2.Code)
+	assert.NotEmpty(t, rec2.Header().Get("Retry-After"))
+	assert.Contains(t, rec2.Header().Get(echo.HeaderContentType), "application/problem+json")
+
+	// 2. General API allows burst=2 for a distinct IP, 3rd immediate request -> 429.
+	for i := range 2 {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/ping", nil)
+		req.RemoteAddr = "203.0.113.20:5678"
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		require.Equal(t, http.StatusNoContent, rec.Code, "attempt %d should succeed", i+1)
+	}
+	overReq := httptest.NewRequest(http.MethodGet, "/api/v1/ping", nil)
+	overReq.RemoteAddr = "203.0.113.20:5678"
+	overRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(overRec, overReq)
+	require.Equal(t, http.StatusTooManyRequests, overRec.Code)
+	assert.NotEmpty(t, overRec.Header().Get("Retry-After"))
+
+	// 3. /healthz is skipped by rate limiting so liveness probes never get throttled.
+	healthReq := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	healthReq.RemoteAddr = "203.0.113.20:5678"
+	healthRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(healthRec, healthReq)
+	require.Equal(t, http.StatusOK, healthRec.Code)
+}
