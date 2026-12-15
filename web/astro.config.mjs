@@ -1,6 +1,6 @@
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
-import starlightThemeRosePine from 'starlight-theme-rose-pine';
+import starlightThemeVintage from 'starlight-theme-vintage';
 
 const apiBaseUrl = (process.env.PUBLIC_API_URL || 'http://localhost:8080').replace(/\/+$/, '');
 const scalarDocsUrl = `${apiBaseUrl}/docs`;
@@ -15,7 +15,7 @@ export default defineConfig({
       title: 'C3 Docs',
       description:
         'Interactive learning guide for C3 — clean Go web architecture with Echo v4, Huma v2 (Scalar), echo-jwt/v4, sqlc, PostgreSQL, and safe auto-migrations.',
-      plugins: [starlightThemeRosePine()],
+      plugins: [starlightThemeVintage()],
       head: [
         {
           tag: 'script',

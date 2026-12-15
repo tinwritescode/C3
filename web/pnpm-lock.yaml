@@ -14,9 +14,9 @@ importers:
       astro:
         specifier: ^7.5.1
         version: 7.5.1(@types/node@26.6.12)(yaml@2.9.1)
-      starlight-theme-rose-pine:
-        specifier: ^0.3.1
-        version: 0.3.1(@astrojs/starlight@0.43.3(astro@7.5.1(@types/node@26.6.12)(yaml@2.9.1)))
+      starlight-theme-vintage:
+        specifier: ^0.3.0
+        version: 0.3.0(@astrojs/starlight@0.43.3(astro@7.5.1(@types/node@26.6.12)(yaml@2.9.1)))
 
 packages:
 
@@ -1412,11 +1412,10 @@ packages:
   space-separated-tokens@2.0.2:
     resolution: {integrity: sha512-PEGlAwrG8yXGXRjW32fGbg66JAlOAwbObuqVoJpv/mRgoWDQfgH1wDPvtzWyUSNAXBGSk8h755YDbbcEy3SH2Q==}
 
-  starlight-theme-rose-pine@0.3.1:
-    resolution: {integrity: sha512-XtXhAmqNfnhHMJwErhWIpGXJyrrxfwKewPq5BGBGIL5MjLaubWZbe/yg/glRGlnV3lcvgZ+lIu6pHOuMeN9lxQ==}
-    engines: {node: '>=22.12.0'}
+  starlight-theme-vintage@0.3.0:
+    resolution: {integrity: sha512-CFGFDj6EX8dvK3GbiW0rEcz74H+KsuCOyYVnRsioBJCjHI7LLQeQgZ1MSuxFSJiozuG/w6hD6apkRzRkCZ1COA==}
     peerDependencies:
-      '@astrojs/starlight': '>=0.42.0'
+      '@astrojs/starlight': '>=0.43.0'
 
   stringify-entities@4.0.5:
     resolution: {integrity: sha512-jNuI2fNNw5ecxrWmgm90R3iH0Kc/94AQwoQWoSUYphWzvmUA2pjFG34H56Z7Z3FkvH3FpYwwewKAa97oQnPFhw==}
@@ -3211,7 +3210,7 @@ snapshots:
 
   space-separated-tokens@2.0.2: {}
 
-  starlight-theme-rose-pine@0.3.1(@astrojs/starlight@0.43.3(astro@7.5.1(@types/node@26.6.12)(yaml@2.9.1))):
+  starlight-theme-vintage@0.3.0(@astrojs/starlight@0.43.3(astro@7.5.1(@types/node@26.6.12)(yaml@2.9.1))):
     dependencies:
       '@astrojs/starlight': 0.43.3(astro@7.5.1(@types/node@26.6.12)(yaml@2.9.1))
 
