@@ -19,6 +19,7 @@ const DefaultJWTSecret = "dev-only-change-me-in-production-32bytes"
 type Config struct {
 	AppEnv           string        `env:"APP_ENV" envDefault:"development"`
 	Addr             string        `env:"ADDR" envDefault:":8080"`
+	Port             string        `env:"PORT"`
 	BodyLimit        string        `env:"BODY_LIMIT" envDefault:"1M"`
 	CORSAllowOrigins []string      `env:"CORS_ALLOW_ORIGINS" envSeparator:"," envDefault:"*"`
 	ReadTimeout      time.Duration `env:"READ_TIMEOUT" envDefault:"10s"`
@@ -63,4 +64,16 @@ func Load() (Config, error) {
 // IsProduction reports whether the app is running in production mode.
 func (c Config) IsProduction() bool {
 	return c.AppEnv == "production"
+}
+
+// ListenAddr returns the TCP address to bind. Platform PaaS hosts like Railway
+// inject PORT; when ADDR is not explicitly customized, PORT takes precedence.
+func (c Config) ListenAddr() string {
+	if c.Port != "" && (c.Addr == "" || c.Addr == ":8080") {
+		return ":" + c.Port
+	}
+	if c.Addr == "" {
+		return ":8080"
+	}
+	return c.Addr
 }

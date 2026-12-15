@@ -45,3 +45,11 @@ func TestLoadRejectsDefaultJWTSecretInProduction(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "JWT_SECRET")
 }
+
+func TestListenAddrHonorsRailwayPort(t *testing.T) {
+	cfg := config.Config{Addr: ":8080", Port: "3456"}
+	assert.Equal(t, ":3456", cfg.ListenAddr())
+
+	custom := config.Config{Addr: "127.0.0.1:9000", Port: "3456"}
+	assert.Equal(t, "127.0.0.1:9000", custom.ListenAddr())
+}

@@ -20,7 +20,8 @@
 
 ```text
 C3/
-├── .github/workflows/ci.yml         # CI: gofmt, go vet, golangci-lint v2, sqlc vet/diff, Safe-Drop guard, go test -race + Postgres 16
+├── .github/workflows/ci.yml         # CI: gofmt, go vet, golangci-lint v2, sqlc vet/diff, Safe-Drop guard, go test -race + Postgres 16, docs build
+├── Dockerfile                       # Minimal distroless Go API container (~15MB) for Railway Serverless (c3-api)
 ├── docker-compose.yml               # Local dev services: PostgreSQL 16 (+ optional Adminer via --profile tools)
 ├── sqlc.yaml                        # Compiles migrations/ + internal/note/sql/queries.sql -> internal/note/notesql/
 ├── migrations/
@@ -103,6 +104,13 @@ make ci            # Runs go vet, golangci-lint, sqlc vet/diff, go test -race, a
 # Include real PostgreSQL integration test (same as GitHub Actions CI)
 TEST_DATABASE_URL="postgres://postgres:postgres@localhost:5432/c3?sslmode=disable" go test -race -v ./...
 ```
+
+## Railway Serverless Deployment (2-Service Architecture)
+
+C3 deploys as **two separate low-cost Railway Serverless services** (plus Railway PostgreSQL), all with `sleepApplication: true` so idle containers sleep to `$0`:
+
+- **`c3-api`** (`Dockerfile`): ~15 MB distroless Go API + Scalar `/docs` + auto-migrations, configured with `DB_MIN_CONNS=0` and `DB_MAX_CONN_IDLE_TIME=2m` so idle connections close cleanly and let Railway Serverless sleep.
+- **`c3-docs`** (`web/Dockerfile` + `web/Caddyfile`): Astro Starlight interactive learning docs served by Caddy (~5 MB RAM), linked to `c3-api`'s Scalar `/docs` via `PUBLIC_API_URL`.
 
 ## Further Reading
 

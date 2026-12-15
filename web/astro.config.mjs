@@ -1,6 +1,9 @@
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
 
+const apiBaseUrl = (process.env.PUBLIC_API_URL || 'http://localhost:8080').replace(/\/+$/, '');
+const scalarDocsUrl = `${apiBaseUrl}/docs`;
+
 export default defineConfig({
   integrations: [
     starlight({
@@ -62,6 +65,7 @@ export default defineConfig({
           items: [
             { label: 'Best Practices & GoLand', slug: 'guides/best-practices' },
             { label: 'Safe Schema Migrations', slug: 'guides/safe-migrations' },
+            { label: 'API Reference (Scalar)', link: scalarDocsUrl, attrs: { target: '_blank', rel: 'noopener noreferrer' } },
           ],
         },
       ],

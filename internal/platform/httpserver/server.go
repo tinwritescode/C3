@@ -155,9 +155,9 @@ func (s *Server) Handler() http.Handler {
 	return s.echo
 }
 
-// Run listens on cfg.Addr and shuts down gracefully when ctx is canceled.
+// Run listens on cfg.ListenAddr() and shuts down gracefully when ctx is canceled.
 func (s *Server) Run(ctx context.Context) error {
-	ln, err := net.Listen("tcp", s.cfg.Addr)
+	ln, err := net.Listen("tcp", s.cfg.ListenAddr())
 	if err != nil {
 		return err
 	}
