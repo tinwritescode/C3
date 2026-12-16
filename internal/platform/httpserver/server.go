@@ -51,11 +51,12 @@ func New(cfg config.Config, log *zap.Logger) *Server {
 		// and HTTPS HSTS headers work accurately behind the proxy.
 		_, anyIPv4, _ := net.ParseCIDR("0.0.0.0/0")
 		_, anyIPv6, _ := net.ParseCIDR("::/0")
-		e.IPExtractor = echo.ExtractIPFromXFFHeader()
-		e.SchemeExtractor = echo.ExtractSchemeFromHeaders(
+		trustAllProxies := []echo.TrustOption{
 			echo.TrustIPRange(anyIPv4),
 			echo.TrustIPRange(anyIPv6),
-		)
+		}
+		e.IPExtractor = echo.ExtractIPFromXFFHeader(trustAllProxies...)
+		e.SchemeExtractor = echo.ExtractSchemeFromHeaders(trustAllProxies...)
 	} else {
 		e.IPExtractor = echo.ExtractIPDirect()
 		e.SchemeExtractor = echo.ExtractSchemeDirect()

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -274,4 +275,59 @@ func TestClerkBearerAuthHTTPFlow(t *testing.T) {
 	require.NoError(t, json.Unmarshal(meRec.Body.Bytes(), &principal))
 	assert.Equal(t, "user_2httpFlow", principal.UserID)
 	assert.Equal(t, auth.DefaultRole, principal.Role)
+}
+
+func TestClerkVerifierCoalescesConcurrentColdStartJWKSFetch(t *testing.T) {
+	priv, _, jwksJSON := generateTestRSAKey(t)
+
+	var jwksHits atomic.Int32
+	jwksServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		jwksHits.Add(1)
+		time.Sleep(30 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(jwksJSON)
+	}))
+	defer jwksServer.Close()
+
+	// Use a unique secret key so Clerk SDK's package-level JWKS cache starts completely cold.
+	verifier, err := auth.NewClerkVerifier(auth.ClerkConfig{
+		SecretKey:  "sk_test_c3_cold_start_coalesce_" + t.Name(),
+		BackendURL: jwksServer.URL,
+		HTTPClient: jwksServer.Client(),
+	})
+	require.NoError(t, err)
+
+	now := time.Now().UTC()
+	token := signClerkJWT(t, priv, "test-clerk-kid-1", jwt.MapClaims{
+		"iss": "https://demo.clerk.accounts.dev",
+		"sub": "user_2concurrent",
+		"sid": "sess_2concurrent",
+		"iat": now.Add(-time.Minute).Unix(),
+		"exp": now.Add(5 * time.Minute).Unix(),
+	})
+
+	const workers = 10
+	errs := make(chan error, workers)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			p, verifyErr := verifier.Verify(context.Background(), token)
+			if verifyErr != nil {
+				errs <- verifyErr
+				return
+			}
+			if p.UserID != "user_2concurrent" {
+				errs <- assert.AnError
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		require.NoError(t, err)
+	}
+	assert.Equal(t, int32(1), jwksHits.Load(), "concurrent cold-start verifications must coalesce into one /jwks fetch")
 }

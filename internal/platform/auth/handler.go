@@ -67,7 +67,7 @@ func RegisterLocalTokenRoute(api huma.API, tm *TokenManager, creds DemoCredentia
 			return nil, huma.Error401Unauthorized("invalid username or password")
 		}
 
-		token, expiresIn, err := tm.Issue(input.Body.Username, "member")
+		token, expiresIn, err := tm.Issue(input.Body.Username, DefaultRole)
 		if err != nil {
 			log.Error("failed to issue jwt", zap.Error(err))
 			return nil, huma.Error500InternalServerError("internal server error")
