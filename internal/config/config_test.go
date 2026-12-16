@@ -60,7 +60,7 @@ func TestLoadRejectsShortJWTSecretInProduction(t *testing.T) {
 func TestLoadRejectsLogMailerInProductionByDefault(t *testing.T) {
 	t.Setenv("APP_ENV", "production")
 	t.Setenv("JWT_SECRET", "super-secret-production-signing-key-32b")
-	t.Setenv("MAILER_PROVIDER", "log")
+	t.Setenv("MAILER_PROVIDER", " LOG ")
 
 	_, err := config.Load()
 	require.Error(t, err)

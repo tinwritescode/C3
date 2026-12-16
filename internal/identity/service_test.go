@@ -265,13 +265,26 @@ func TestServiceOIDCLoginAccountLinkingAndSecurityGuards(t *testing.T) {
 	exchangeCode := parsedRedirect.Query().Get("code")
 	require.NotEmpty(t, exchangeCode)
 
-	oidcPair, err := svc.ExchangeOIDCCode(ctx, exchangeCode)
+	// Exchange requires matching browser binding cookie (extends Login CSRF protection to SPA handoff).
+	_, err = svc.ExchangeOIDCCode(ctx, exchangeCode, "wrong-browser-cookie")
+	require.ErrorIs(t, err, identity.ErrInvalidExchangeCode)
+
+	// Re-start for valid exchange with matching browser binding cookie.
+	startRes2b, err := svc.StartOIDC(ctx, "google", "https://app.example.com/callback")
+	require.NoError(t, err)
+	cbRes2b, err := svc.CompleteOIDC(ctx, "google", googleStub.lastState, "auth-code-ok", "", startRes2b.BrowserBindingCookie)
+	require.NoError(t, err)
+	parsedRedirect2b, err := url.Parse(cbRes2b.RedirectURL)
+	require.NoError(t, err)
+	exchangeCode2b := parsedRedirect2b.Query().Get("code")
+
+	oidcPair, err := svc.ExchangeOIDCCode(ctx, exchangeCode2b, startRes2b.BrowserBindingCookie)
 	require.NoError(t, err)
 	assert.Equal(t, pwPair.User.ID, oidcPair.User.ID)
 	assert.Equal(t, "Alice Nguyen", oidcPair.User.DisplayName)
 
 	// Exchange code is strictly single-use.
-	_, err = svc.ExchangeOIDCCode(ctx, exchangeCode)
+	_, err = svc.ExchangeOIDCCode(ctx, exchangeCode2b, startRes2b.BrowserBindingCookie)
 	require.ErrorIs(t, err, identity.ErrInvalidExchangeCode)
 
 	prof, err := svc.GetProfile(ctx, oidcPair.User.ID)
@@ -280,7 +293,32 @@ func TestServiceOIDCLoginAccountLinkingAndSecurityGuards(t *testing.T) {
 	assert.Equal(t, identity.GoogleIssuerURL, prof.Identities[0].Issuer)
 	assert.Equal(t, "google-sub-12345", prof.Identities[0].ProviderSubject)
 
-	// 6. Unverified OIDC email is rejected.
+	// 6. Pre-account hijacking defense: untrusted IdP signs in FIRST for victim@corp.com
+	//    (email_verified_at stays NULL); when real owner completes Passwordless later,
+	//    untrusted OIDC identity & attacker's refresh token are purged!
+	untrustedStub.claims.Subject = "attacker-sub-prehijack"
+	untrustedStub.claims.Email = "victim@corp.com"
+	attStart, err := svc.StartOIDC(ctx, "custom", "")
+	require.NoError(t, err)
+	attCB, err := svc.CompleteOIDC(ctx, "custom", untrustedStub.lastState, "code-att", "", attStart.BrowserBindingCookie)
+	require.NoError(t, err)
+	require.NotNil(t, attCB.TokenPair)
+	assert.Nil(t, attCB.TokenPair.User.EmailVerifiedAt)
+
+	require.NoError(t, svc.StartPasswordless(ctx, "victim@corp.com"))
+	victimMagic := magicTokenRegex.FindStringSubmatch(mail.last().TextBody)[1]
+	victimPair, err := svc.VerifyMagicLink(ctx, victimMagic)
+	require.NoError(t, err)
+	assert.NotNil(t, victimPair.User.EmailVerifiedAt)
+
+	victimProf, err := svc.GetProfile(ctx, victimPair.User.ID)
+	require.NoError(t, err)
+	assert.Empty(t, victimProf.Identities, "untrusted pre-hijack identity must be purged")
+
+	_, err = svc.Refresh(ctx, attCB.TokenPair.RefreshToken)
+	require.ErrorIs(t, err, identity.ErrInvalidRefreshToken, "attacker refresh session must be revoked")
+
+	// 7. Unverified OIDC email is rejected.
 	googleStub.claims.EmailVerified = false
 	startRes3, err := svc.StartOIDC(ctx, "google", "")
 	require.NoError(t, err)

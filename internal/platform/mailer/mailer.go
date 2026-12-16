@@ -248,6 +248,8 @@ func (s *SMTPSender) Send(ctx context.Context, msg Message) error {
 		}); err != nil {
 			return fmt.Errorf("smtp starttls: %w", err)
 		}
+	} else if !isLoopbackHost(s.cfg.Host) {
+		return fmt.Errorf("smtp relay %s does not advertise STARTTLS; refusing plaintext credential delivery", s.cfg.Host)
 	}
 
 	if s.cfg.Username != "" {
@@ -279,4 +281,13 @@ func (s *SMTPSender) Send(ctx context.Context, msg Message) error {
 		return fmt.Errorf("smtp finalize data: %w", err)
 	}
 	return client.Quit()
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
 }

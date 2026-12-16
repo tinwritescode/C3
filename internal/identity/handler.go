@@ -197,9 +197,17 @@ type oidcCallbackOutput struct {
 }
 
 type exchangeOIDCInput struct {
-	Body struct {
+	BindingCookie string `cookie:"c3_oidc_bind" doc:"HttpOnly browser-binding cookie carried from /oidc/{provider}/start"`
+	Body          struct {
 		Code string `json:"code" minLength:"16" maxLength:"256" required:"true" doc:"60-second single-use exchange code received on SPA redirect"`
 	}
+}
+
+type exchangeOIDCOutput struct {
+	CacheControl string `header:"Cache-Control" example:"no-store"`
+	Pragma       string `header:"Pragma" example:"no-cache"`
+	SetCookie    string `header:"Set-Cookie" doc:"Clears the single-use browser-binding cookie after exchange"`
+	Body         TokenPair
 }
 
 type refreshInput struct {
@@ -296,7 +304,38 @@ func (h *Handler) oidcCallback(ctx context.Context, input *oidcCallbackInput) (*
 		return nil, h.mapDomainError(err)
 	}
 
-	clearCookie := &http.Cookie{
+	out := &oidcCallbackOutput{
+		Status:       http.StatusOK,
+		CacheControl: "no-store",
+		Pragma:       "no-cache",
+		Body:         res.TokenPair,
+	}
+	if res.RedirectURL != "" {
+		// Keep c3_oidc_bind alive until the SPA completes POST /api/v1/auth/oidc/exchange.
+		out.Status = http.StatusFound
+		out.Location = res.RedirectURL
+		out.Body = nil
+	} else {
+		out.SetCookie = h.clearBindingCookie()
+	}
+	return out, nil
+}
+
+func (h *Handler) exchangeOIDCCode(ctx context.Context, input *exchangeOIDCInput) (*exchangeOIDCOutput, error) {
+	pair, err := h.service.ExchangeOIDCCode(ctx, input.Body.Code, input.BindingCookie)
+	if err != nil {
+		return nil, h.mapDomainError(err)
+	}
+	return &exchangeOIDCOutput{
+		CacheControl: "no-store",
+		Pragma:       "no-cache",
+		SetCookie:    h.clearBindingCookie(),
+		Body:         pair,
+	}, nil
+}
+
+func (h *Handler) clearBindingCookie() string {
+	return (&http.Cookie{
 		Name:     oidcBindingCookieName,
 		Value:    "",
 		Path:     "/api/v1/auth/oidc",
@@ -304,29 +343,7 @@ func (h *Handler) oidcCallback(ctx context.Context, input *oidcCallbackInput) (*
 		HttpOnly: true,
 		Secure:   h.secureCookies,
 		SameSite: http.SameSiteLaxMode,
-	}
-
-	out := &oidcCallbackOutput{
-		Status:       http.StatusOK,
-		CacheControl: "no-store",
-		Pragma:       "no-cache",
-		SetCookie:    clearCookie.String(),
-		Body:         res.TokenPair,
-	}
-	if res.RedirectURL != "" {
-		out.Status = http.StatusFound
-		out.Location = res.RedirectURL
-		out.Body = nil
-	}
-	return out, nil
-}
-
-func (h *Handler) exchangeOIDCCode(ctx context.Context, input *exchangeOIDCInput) (*tokenPairOutput, error) {
-	pair, err := h.service.ExchangeOIDCCode(ctx, input.Body.Code)
-	if err != nil {
-		return nil, h.mapDomainError(err)
-	}
-	return newTokenPairOutput(pair), nil
+	}).String()
 }
 
 func (h *Handler) refresh(ctx context.Context, input *refreshInput) (*tokenPairOutput, error) {
@@ -388,6 +405,8 @@ func (h *Handler) mapDomainError(err error) error {
 		errors.Is(err, ErrInvalidRefreshToken),
 		errors.Is(err, ErrRefreshTokenReused):
 		return huma.Error401Unauthorized(err.Error())
+	case errors.Is(err, ErrOIDCProviderUnavailable):
+		return huma.Error502BadGateway(err.Error())
 	default:
 		return httpserver.InternalError(h.log, err)
 	}

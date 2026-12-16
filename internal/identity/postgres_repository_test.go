@@ -91,9 +91,49 @@ func TestPostgresIdentityIntegration(t *testing.T) {
 	require.NoError(t, err)
 	parsedRedirect, err := url.Parse(cbRes.RedirectURL)
 	require.NoError(t, err)
-	oidcPair, err := svc.ExchangeOIDCCode(ctx, parsedRedirect.Query().Get("code"))
+	oidcPair, err := svc.ExchangeOIDCCode(ctx, parsedRedirect.Query().Get("code"), startRes.BrowserBindingCookie)
 	require.NoError(t, err)
 	assert.Equal(t, pwPair.User.ID, oidcPair.User.ID)
+
+	// 2b. Pre-account hijacking defense in real Postgres: untrusted OIDC creates unverified user first,
+	//     then verified Passwordless login purges untrusted OIDC identity & revokes attacker's refresh token.
+	untrustedPG := &stubOIDCProvider{
+		info: identity.ProviderInfo{
+			Name:        "custom",
+			DisplayName: "Custom",
+			Issuer:      "https://untrusted.pg.example",
+		},
+		trustEmailLink: false,
+		claims: identity.OIDCClaims{
+			Issuer:        "https://untrusted.pg.example",
+			Subject:       "pg-att-" + uuid.NewString(),
+			Email:         "prehijack-" + uuid.NewString() + "@corp.example",
+			EmailVerified: true,
+		},
+	}
+	svcUntrusted, err := identity.NewService(repo, tm, mail, []identity.OIDCProvider{untrustedPG}, identity.ServiceConfig{
+		FrontendBaseURL: "https://app.example.com",
+		OTPSecret:       "pg-identity-test-secret-32-bytes!",
+	}, zap.NewNop())
+	require.NoError(t, err)
+
+	attStart, err := svcUntrusted.StartOIDC(ctx, "custom", "")
+	require.NoError(t, err)
+	attCB, err := svcUntrusted.CompleteOIDC(ctx, "custom", untrustedPG.lastState, "code-att", "", attStart.BrowserBindingCookie)
+	require.NoError(t, err)
+	assert.Nil(t, attCB.TokenPair.User.EmailVerifiedAt)
+
+	require.NoError(t, svcUntrusted.StartPasswordless(ctx, untrustedPG.claims.Email))
+	vicMagic := magicTokenRegex.FindStringSubmatch(mail.last().TextBody)[1]
+	vicPair, err := svcUntrusted.VerifyMagicLink(ctx, vicMagic)
+	require.NoError(t, err)
+	assert.NotNil(t, vicPair.User.EmailVerifiedAt)
+
+	vicProf, err := svcUntrusted.GetProfile(ctx, vicPair.User.ID)
+	require.NoError(t, err)
+	assert.Empty(t, vicProf.Identities)
+	_, err = svcUntrusted.Refresh(ctx, attCB.TokenPair.RefreshToken)
+	require.ErrorIs(t, err, identity.ErrInvalidRefreshToken)
 
 	// Replaying state fails.
 	_, err = svc.CompleteOIDC(ctx, "google", googleStub.lastState, "pg-code", "", startRes.BrowserBindingCookie)

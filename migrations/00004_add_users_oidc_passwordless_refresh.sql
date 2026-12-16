@@ -60,10 +60,11 @@ CREATE INDEX IF NOT EXISTS idx_oidc_auth_states_expires_at
     ON oidc_auth_states (expires_at);
 
 CREATE TABLE IF NOT EXISTS oidc_exchange_codes (
-    code_hash  TEXT        PRIMARY KEY,
-    user_id    UUID        NOT NULL REFERENCES users (id) ON DELETE CASCADE,
-    expires_at TIMESTAMPTZ NOT NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    code_hash            TEXT        PRIMARY KEY,
+    user_id              UUID        NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    browser_binding_hash TEXT        NOT NULL,
+    expires_at           TIMESTAMPTZ NOT NULL,
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE INDEX IF NOT EXISTS idx_oidc_exchange_codes_expires_at

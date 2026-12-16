@@ -2,6 +2,7 @@ package identity
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"time"
@@ -32,9 +33,38 @@ func NewPostgresRepository(pool *pgxpool.Pool) *PostgresRepository {
 	}
 }
 
-// UpsertUserByEmail creates or updates a user keyed by normalized email.
-func (r *PostgresRepository) UpsertUserByEmail(ctx context.Context, u User) (User, error) {
-	row, err := r.queries.UpsertUserByEmail(ctx, identitysql.UpsertUserByEmailParams{
+// UpsertVerifiedEmailUser creates or updates a user verified by direct email ownership.
+// If an unverified pre-created account exists (e.g. from an untrusted OIDC IdP), it
+// purges untrusted OIDC identities and revokes all refresh tokens inside the same
+// email-serialized transaction to prevent pre-account hijacking.
+func (r *PostgresRepository) UpsertVerifiedEmailUser(ctx context.Context, u User, now time.Time) (User, error) {
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return User{}, fmt.Errorf("begin verified email upsert tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	qtx := r.queries.WithTx(tx)
+	if err := qtx.AcquireAdvisoryXactLock(ctx, "email:"+u.Email); err != nil {
+		return User{}, fmt.Errorf("lock user email: %w", err)
+	}
+
+	existing, err := qtx.GetUserByEmailForUpdate(ctx, u.Email)
+	if err == nil && !existing.EmailVerifiedAt.Valid {
+		if delErr := qtx.DeleteUserIdentitiesByUserID(ctx, existing.ID); delErr != nil {
+			return User{}, fmt.Errorf("purge untrusted identities: %w", delErr)
+		}
+		if revErr := qtx.RevokeAllUserRefreshTokens(ctx, identitysql.RevokeAllUserRefreshTokensParams{
+			UserID:    existing.ID,
+			RevokedAt: pgtype.Timestamptz{Time: now, Valid: true},
+		}); revErr != nil {
+			return User{}, fmt.Errorf("revoke unverified user sessions: %w", revErr)
+		}
+	} else if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return User{}, fmt.Errorf("lookup user by email: %w", err)
+	}
+
+	row, err := qtx.UpsertUserByEmail(ctx, identitysql.UpsertUserByEmailParams{
 		ID:              u.ID,
 		Email:           u.Email,
 		DisplayName:     u.DisplayName,
@@ -44,7 +74,10 @@ func (r *PostgresRepository) UpsertUserByEmail(ctx context.Context, u User) (Use
 		UpdatedAt:       u.UpdatedAt,
 	})
 	if err != nil {
-		return User{}, fmt.Errorf("upsert user: %w", err)
+		return User{}, fmt.Errorf("upsert verified user: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return User{}, fmt.Errorf("commit verified user tx: %w", err)
 	}
 	return toDomainUser(row), nil
 }
@@ -71,7 +104,7 @@ func (r *PostgresRepository) ResolveOrCreateOIDCUser(ctx context.Context, candid
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	qtx := r.queries.WithTx(tx)
-	if err := qtx.AcquireAdvisoryXactLock(ctx, "oidc-email:"+candidate.Email); err != nil {
+	if err := qtx.AcquireAdvisoryXactLock(ctx, "email:"+candidate.Email); err != nil {
 		return User{}, fmt.Errorf("lock oidc email: %w", err)
 	}
 
@@ -101,27 +134,40 @@ func (r *PostgresRepository) ResolveOrCreateOIDCUser(ctx context.Context, candid
 		return User{}, fmt.Errorf("lookup oidc identity: %w", err)
 	}
 
-	// 2. Enforce issuer email-linking trust policy before auto-linking onto an existing email account.
-	emailExists, err := qtx.UserExistsByEmail(ctx, candidate.Email)
-	if err != nil {
-		return User{}, fmt.Errorf("check existing email: %w", err)
-	}
-	if emailExists && !allowAutoLinkByEmail {
-		return User{}, ErrEmailLinkRequiresVerification
-	}
-
-	// 3. Upsert user and link (issuer, sub) atomically inside the same transaction.
-	userRow, err := qtx.UpsertUserByEmail(ctx, identitysql.UpsertUserByEmailParams{
-		ID:              candidate.ID,
-		Email:           candidate.Email,
-		DisplayName:     candidate.DisplayName,
-		Role:            candidate.Role,
-		EmailVerifiedAt: toPGTime(candidate.EmailVerifiedAt),
-		CreatedAt:       candidate.CreatedAt,
-		UpdatedAt:       candidate.UpdatedAt,
-	})
-	if err != nil {
-		return User{}, fmt.Errorf("upsert oidc user: %w", err)
+	// 2. Enforce issuer email-linking trust policy atomically.
+	//    When allowAutoLinkByEmail is false, insert ONLY if the email does not exist
+	//    (ON CONFLICT DO NOTHING) and leave email_verified_at NULL so a later verified
+	//    Passwordless login by the real owner can safely reclaim the email.
+	var userRow identitysql.User
+	if allowAutoLinkByEmail {
+		userRow, err = qtx.UpsertUserByEmail(ctx, identitysql.UpsertUserByEmailParams{
+			ID:              candidate.ID,
+			Email:           candidate.Email,
+			DisplayName:     candidate.DisplayName,
+			Role:            candidate.Role,
+			EmailVerifiedAt: toPGTime(candidate.EmailVerifiedAt),
+			CreatedAt:       candidate.CreatedAt,
+			UpdatedAt:       candidate.UpdatedAt,
+		})
+		if err != nil {
+			return User{}, fmt.Errorf("upsert oidc user: %w", err)
+		}
+	} else {
+		userRow, err = qtx.InsertUserIfEmailNotExists(ctx, identitysql.InsertUserIfEmailNotExistsParams{
+			ID:              candidate.ID,
+			Email:           candidate.Email,
+			DisplayName:     candidate.DisplayName,
+			Role:            candidate.Role,
+			EmailVerifiedAt: pgtype.Timestamptz{}, // Untrusted IdP does not assert authoritative email ownership.
+			CreatedAt:       candidate.CreatedAt,
+			UpdatedAt:       candidate.UpdatedAt,
+		})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return User{}, ErrEmailLinkRequiresVerification
+			}
+			return User{}, fmt.Errorf("insert oidc user: %w", err)
+		}
 	}
 
 	linked, err := qtx.LinkUserIdentity(ctx, identitysql.LinkUserIdentityParams{
@@ -203,6 +249,14 @@ func (r *PostgresRepository) CreateAuthChallenge(ctx context.Context, ch AuthCha
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit auth challenge tx: %w", err)
+	}
+	return nil
+}
+
+// DeleteAuthChallenge deletes a challenge by ID (best-effort rollback on mail dispatch failure).
+func (r *PostgresRepository) DeleteAuthChallenge(ctx context.Context, id uuid.UUID) error {
+	if err := r.queries.DeleteAuthChallengeByID(ctx, id); err != nil {
+		return fmt.Errorf("delete auth challenge: %w", err)
 	}
 	return nil
 }
@@ -297,8 +351,7 @@ func (r *PostgresRepository) SaveOIDCState(ctx context.Context, state OIDCState)
 	return nil
 }
 
-// ConsumeOIDCState atomically deletes a matching state row (cleaning up expired rows too)
-// and rejects expired states.
+// ConsumeOIDCState atomically deletes the matching state row and rejects expired states.
 func (r *PostgresRepository) ConsumeOIDCState(ctx context.Context, stateHash, provider string, now time.Time) (OIDCState, error) {
 	row, err := r.queries.ConsumeOIDCState(ctx, identitysql.ConsumeOIDCStateParams{
 		StateHash: stateHash,
@@ -325,21 +378,22 @@ func (r *PostgresRepository) ConsumeOIDCState(ctx context.Context, stateHash, pr
 	}, nil
 }
 
-// SaveOIDCExchangeCode stores a 60s single-use SPA handoff code.
+// SaveOIDCExchangeCode stores a 60s single-use SPA handoff code bound to browserBindingHash.
 func (r *PostgresRepository) SaveOIDCExchangeCode(ctx context.Context, code OIDCExchangeCode) error {
 	if err := r.queries.InsertOIDCExchangeCode(ctx, identitysql.InsertOIDCExchangeCodeParams{
-		CodeHash:  code.CodeHash,
-		UserID:    code.UserID,
-		ExpiresAt: code.ExpiresAt,
-		CreatedAt: code.CreatedAt,
+		CodeHash:           code.CodeHash,
+		UserID:             code.UserID,
+		BrowserBindingHash: code.BrowserBindingHash,
+		ExpiresAt:          code.ExpiresAt,
+		CreatedAt:          code.CreatedAt,
 	}); err != nil {
 		return fmt.Errorf("insert oidc exchange code: %w", err)
 	}
 	return nil
 }
 
-// ConsumeOIDCExchangeCode atomically consumes a single-use handoff code and returns the owning user.
-func (r *PostgresRepository) ConsumeOIDCExchangeCode(ctx context.Context, codeHash string, now time.Time) (User, error) {
+// ConsumeOIDCExchangeCode atomically consumes a single-use handoff code bound to browserBindingHash.
+func (r *PostgresRepository) ConsumeOIDCExchangeCode(ctx context.Context, codeHash, browserBindingHash string, now time.Time) (User, error) {
 	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return User{}, fmt.Errorf("begin exchange code tx: %w", err)
@@ -354,8 +408,8 @@ func (r *PostgresRepository) ConsumeOIDCExchangeCode(ctx context.Context, codeHa
 		}
 		return User{}, fmt.Errorf("consume oidc exchange code: %w", err)
 	}
-	if !row.ExpiresAt.After(now) {
-		// Commit deletion of the expired code before returning invalid.
+	if !row.ExpiresAt.After(now) || subtle.ConstantTimeCompare([]byte(row.BrowserBindingHash), []byte(browserBindingHash)) != 1 {
+		// Commit deletion of the expired/invalidated code before returning invalid.
 		_ = tx.Commit(ctx)
 		return User{}, ErrInvalidExchangeCode
 	}

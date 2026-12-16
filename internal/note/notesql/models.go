@@ -60,10 +60,11 @@ type OidcAuthState struct {
 }
 
 type OidcExchangeCode struct {
-	CodeHash  string
-	UserID    uuid.UUID
-	ExpiresAt time.Time
-	CreatedAt time.Time
+	CodeHash           string
+	UserID             uuid.UUID
+	BrowserBindingHash string
+	ExpiresAt          time.Time
+	CreatedAt          time.Time
 }
 
 type RefreshToken struct {

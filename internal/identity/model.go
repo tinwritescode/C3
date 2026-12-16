@@ -26,6 +26,7 @@ var (
 	ErrUnverifiedOIDCEmail           = errors.New("OIDC provider did not verify this account's email address")
 	ErrEmailLinkRequiresVerification = errors.New("an account with this email already exists; sign in with an existing method to link this provider")
 	ErrOIDCExchangeFailed            = errors.New("failed to verify identity with OIDC provider")
+	ErrOIDCProviderUnavailable       = errors.New("OIDC identity provider is temporarily unavailable")
 	ErrOIDCAccessDenied              = errors.New("OIDC sign-in was cancelled or denied by the provider")
 	ErrInvalidExchangeCode           = errors.New("OIDC exchange code is invalid or expired")
 	ErrInvalidRefreshToken           = errors.New("refresh token is invalid, expired, or revoked")
@@ -85,12 +86,14 @@ type OIDCState struct {
 	CreatedAt          time.Time
 }
 
-// OIDCExchangeCode stores a 60-second single-use handoff code exchanged by SPAs via POST /api/v1/auth/oidc/exchange.
+// OIDCExchangeCode stores a 60-second single-use handoff code bound to the initiating
+// browser cookie and exchanged by SPAs via POST /api/v1/auth/oidc/exchange.
 type OIDCExchangeCode struct {
-	CodeHash  string
-	UserID    uuid.UUID
-	ExpiresAt time.Time
-	CreatedAt time.Time
+	CodeHash           string
+	UserID             uuid.UUID
+	BrowserBindingHash string
+	ExpiresAt          time.Time
+	CreatedAt          time.Time
 }
 
 // RefreshToken represents a persisted hashed refresh token participating in a rotation family.

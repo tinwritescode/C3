@@ -10,6 +10,27 @@ SET display_name = CASE
     updated_at = EXCLUDED.updated_at
 RETURNING id, email, display_name, role, email_verified_at, created_at, updated_at;
 
+-- name: InsertUserIfEmailNotExists :one
+INSERT INTO users (id, email, display_name, role, email_verified_at, created_at, updated_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7)
+ON CONFLICT (email) DO NOTHING
+RETURNING id, email, display_name, role, email_verified_at, created_at, updated_at;
+
+-- name: GetUserByEmailForUpdate :one
+SELECT id, email, display_name, role, email_verified_at, created_at, updated_at
+FROM users
+WHERE email = $1
+FOR UPDATE;
+
+-- name: DeleteUserIdentitiesByUserID :exec
+DELETE FROM user_identities
+WHERE user_id = $1;
+
+-- name: RevokeAllUserRefreshTokens :exec
+UPDATE refresh_tokens
+SET revoked_at = COALESCE(revoked_at, $2)
+WHERE user_id = $1;
+
 -- name: GetUserByID :one
 SELECT id, email, display_name, role, email_verified_at, created_at, updated_at
 FROM users
@@ -60,6 +81,10 @@ WHERE email = $1
 INSERT INTO auth_challenges (id, email, otp_hash, magic_token_hash, attempts, max_attempts, expires_at, consumed_at, created_at)
 VALUES ($1, $2, $3, $4, 0, $5, $6, NULL, $7);
 
+-- name: DeleteAuthChallengeByID :exec
+DELETE FROM auth_challenges
+WHERE id = $1;
+
 -- name: IncrementChallengeAttempts :one
 UPDATE auth_challenges
 SET attempts = attempts + 1
@@ -93,13 +118,13 @@ WHERE state_hash = $1
 RETURNING state_hash, provider, browser_binding_hash, nonce, pkce_verifier, redirect_to, expires_at, created_at;
 
 -- name: InsertOIDCExchangeCode :exec
-INSERT INTO oidc_exchange_codes (code_hash, user_id, expires_at, created_at)
-VALUES ($1, $2, $3, $4);
+INSERT INTO oidc_exchange_codes (code_hash, user_id, browser_binding_hash, expires_at, created_at)
+VALUES ($1, $2, $3, $4, $5);
 
 -- name: ConsumeOIDCExchangeCode :one
 DELETE FROM oidc_exchange_codes
 WHERE code_hash = $1
-RETURNING code_hash, user_id, expires_at, created_at;
+RETURNING code_hash, user_id, browser_binding_hash, expires_at, created_at;
 
 -- name: InsertRefreshToken :exec
 INSERT INTO refresh_tokens (id, family_id, user_id, token_hash, expires_at, revoked_at, replaced_by_id, created_at)

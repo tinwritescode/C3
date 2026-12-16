@@ -200,6 +200,10 @@ func (s *Service) StartPasswordless(ctx context.Context, rawEmail string) error 
 		TextBody: textBody,
 		HTMLBody: htmlBody,
 	}); err != nil {
+		// Best-effort rollback so an immediate retry after a transient mail failure isn't blocked by cooldown.
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+		_ = s.repo.DeleteAuthChallenge(cleanupCtx, ch.ID)
 		return fmt.Errorf("dispatch passwordless email: %w", err)
 	}
 
@@ -337,6 +341,13 @@ func (s *Service) CompleteOIDC(ctx context.Context, providerName, rawState, code
 
 	claims, err := provider.ExchangeAndVerify(ctx, code, savedState.PKCEVerifier, savedState.Nonce)
 	if err != nil {
+		if errors.Is(err, ErrOIDCProviderUnavailable) {
+			s.log.Error("oidc upstream provider unavailable",
+				zap.String("provider", provider.Info().Name),
+				zap.Error(err),
+			)
+			return OIDCCallbackResult{}, ErrOIDCProviderUnavailable
+		}
 		s.log.Warn("oidc exchange failed",
 			zap.String("provider", provider.Info().Name),
 			zap.Error(err),
@@ -384,10 +395,11 @@ func (s *Service) CompleteOIDC(ctx context.Context, providerName, rawState, code
 			return OIDCCallbackResult{}, fmt.Errorf("generate oidc exchange code: %w", err)
 		}
 		if err := s.repo.SaveOIDCExchangeCode(ctx, OIDCExchangeCode{
-			CodeHash:  sha256Hex(exchangeCode),
-			UserID:    user.ID,
-			ExpiresAt: now.Add(oidcExchangeCodeTTL),
-			CreatedAt: now,
+			CodeHash:           sha256Hex(exchangeCode),
+			UserID:             user.ID,
+			BrowserBindingHash: savedState.BrowserBindingHash,
+			ExpiresAt:          now.Add(oidcExchangeCodeTTL),
+			CreatedAt:          now,
 		}); err != nil {
 			return OIDCCallbackResult{}, err
 		}
@@ -405,14 +417,17 @@ func (s *Service) CompleteOIDC(ctx context.Context, providerName, rawState, code
 	return OIDCCallbackResult{TokenPair: &pair}, nil
 }
 
-// ExchangeOIDCCode atomically consumes a 60s single-use OIDC handoff code and mints a TokenPair.
-func (s *Service) ExchangeOIDCCode(ctx context.Context, rawCode string) (TokenPair, error) {
+// ExchangeOIDCCode atomically consumes a 60s single-use OIDC handoff code bound to
+// rawBrowserBinding (extending RFC 9700 Login CSRF protection through the SPA handoff)
+// and mints a TokenPair.
+func (s *Service) ExchangeOIDCCode(ctx context.Context, rawCode, rawBrowserBinding string) (TokenPair, error) {
 	code := strings.TrimSpace(rawCode)
-	if len(code) < 16 {
+	binding := strings.TrimSpace(rawBrowserBinding)
+	if len(code) < 16 || binding == "" {
 		return TokenPair{}, ErrInvalidExchangeCode
 	}
 	now := s.now()
-	user, err := s.repo.ConsumeOIDCExchangeCode(ctx, sha256Hex(code), now)
+	user, err := s.repo.ConsumeOIDCExchangeCode(ctx, sha256Hex(code), sha256Hex(binding), now)
 	if err != nil {
 		return TokenPair{}, err
 	}
@@ -489,7 +504,7 @@ func (s *Service) GetProfile(ctx context.Context, userID uuid.UUID) (UserProfile
 }
 
 func (s *Service) completeEmailLogin(ctx context.Context, email, displayName string, now time.Time) (TokenPair, error) {
-	user, err := s.repo.UpsertUserByEmail(ctx, newVerifiedUser(email, displayName, now))
+	user, err := s.repo.UpsertVerifiedEmailUser(ctx, newVerifiedUser(email, displayName, now), now)
 	if err != nil {
 		return TokenPair{}, err
 	}

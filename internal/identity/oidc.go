@@ -139,7 +139,13 @@ func (p *CoreOSOIDCProvider) ExchangeAndVerify(ctx context.Context, code, codeVe
 
 	token, err := p.oauth2Cfg.Exchange(ctx, code, oauth2.VerifierOption(codeVerifier))
 	if err != nil {
-		return OIDCClaims{}, fmt.Errorf("%w: exchange code: %w", ErrOIDCExchangeFailed, err)
+		var retrieveErr *oauth2.RetrieveError
+		if errors.As(err, &retrieveErr) && retrieveErr.Response != nil &&
+			retrieveErr.Response.StatusCode >= http.StatusBadRequest &&
+			retrieveErr.Response.StatusCode < http.StatusInternalServerError {
+			return OIDCClaims{}, fmt.Errorf("%w: exchange code rejected: %w", ErrOIDCExchangeFailed, err)
+		}
+		return OIDCClaims{}, fmt.Errorf("%w: exchange code upstream error: %w", ErrOIDCProviderUnavailable, err)
 	}
 
 	rawIDToken, ok := token.Extra("id_token").(string)
@@ -168,13 +174,19 @@ func (p *CoreOSOIDCProvider) ExchangeAndVerify(ctx context.Context, code, codeVe
 		return OIDCClaims{}, fmt.Errorf("%w: parse claims: %w", ErrOIDCExchangeFailed, err)
 	}
 
-	// OIDC Core §3.1.3.7: if multiple audiences exist or azp is present, azp MUST match client_id.
-	if (len(idToken.Audience) > 1 || parsed.AuthorizedPty != "") && parsed.AuthorizedPty != p.clientID {
+	// OIDC Core §3.1.3.7: require aud to contain only our client_id (reject untrusted extra audiences)
+	// and validate azp when present.
+	if len(idToken.Audience) != 1 || idToken.Audience[0] != p.clientID {
+		return OIDCClaims{}, fmt.Errorf("%w: id_token audience contains untrusted parties", ErrOIDCExchangeFailed)
+	}
+	if parsed.AuthorizedPty != "" && parsed.AuthorizedPty != p.clientID {
 		return OIDCClaims{}, fmt.Errorf("%w: azp claim does not match client_id", ErrOIDCExchangeFailed)
 	}
 
 	return OIDCClaims{
-		Issuer:        idToken.Issuer,
+		// Use canonical configured issuer (already verified by go-oidc) to prevent
+		// Google's legacy "accounts.google.com" vs "https://accounts.google.com" split.
+		Issuer:        p.info.Issuer,
 		Subject:       parsed.Subject,
 		Email:         parsed.Email,
 		EmailVerified: bool(parsed.EmailVerified),

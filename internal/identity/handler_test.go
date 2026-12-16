@@ -92,7 +92,8 @@ func TestIdentityHTTPFlows(t *testing.T) {
 	srv.Handler().ServeHTTP(csrfRec, csrfReq)
 	require.Equal(t, http.StatusUnauthorized, csrfRec.Code)
 
-	// 2c. Callback WITH matching cookie redirects (302) to SPA with 60s single-use exchange code -> POST /oidc/exchange.
+	// 2c. Callback WITH matching cookie redirects (302) to SPA with 60s single-use exchange code
+	//     and preserves c3_oidc_bind until POST /oidc/exchange verifies & clears it.
 	cbReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/oidc/google/callback?state="+googleStub.lastState+"&code=ok-code", nil)
 	cbReq.AddCookie(startCookies[0])
 	cbRec := httptest.NewRecorder()
@@ -108,6 +109,7 @@ func TestIdentityHTTPFlows(t *testing.T) {
 	exReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/oidc/exchange",
 		bytes.NewBufferString(`{"code":"`+exchangeCode+`"}`))
 	exReq.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	exReq.AddCookie(startCookies[0])
 	exRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(exRec, exReq)
 	require.Equal(t, http.StatusOK, exRec.Code)

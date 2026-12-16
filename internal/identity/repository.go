@@ -2,6 +2,7 @@ package identity
 
 import (
 	"context"
+	"crypto/subtle"
 	"sync"
 	"time"
 
@@ -12,7 +13,11 @@ import (
 // Service depends only on this interface; PostgresRepository and MemoryRepository
 // implement it identically so all auth flows are testable without Postgres.
 type Repository interface {
-	UpsertUserByEmail(ctx context.Context, user User) (User, error)
+	// UpsertVerifiedEmailUser atomically creates or updates a user verified by direct
+	// email ownership (Passwordless). If an unverified pre-created account exists
+	// (e.g. from an untrusted OIDC IdP), it purges untrusted OIDC identities and
+	// revokes existing refresh tokens before verifying the email (pre-account-hijacking defense).
+	UpsertVerifiedEmailUser(ctx context.Context, user User, now time.Time) (User, error)
 	GetUserByID(ctx context.Context, id uuid.UUID) (User, error)
 	// ResolveOrCreateOIDCUser atomically resolves an existing (issuer, subject) link,
 	// or creates/links the user by verified email when allowAutoLinkByEmail permits it.
@@ -25,6 +30,7 @@ type Repository interface {
 	// ErrResendCooldown without invalidating the active challenge if too recent),
 	// invalidates any prior active challenge for ch.Email, and inserts ch.
 	CreateAuthChallenge(ctx context.Context, ch AuthChallenge, resendCooldown time.Duration) error
+	DeleteAuthChallenge(ctx context.Context, id uuid.UUID) error
 	// VerifyAndConsumeOTP atomically locks the active challenge for email, verifies
 	// expiry/attempt cap/HMAC digest, and either increments attempts or marks consumed
 	// inside a single transaction (zero TOCTOU race).
@@ -35,7 +41,7 @@ type Repository interface {
 	ConsumeOIDCState(ctx context.Context, stateHash, provider string, now time.Time) (OIDCState, error)
 
 	SaveOIDCExchangeCode(ctx context.Context, code OIDCExchangeCode) error
-	ConsumeOIDCExchangeCode(ctx context.Context, codeHash string, now time.Time) (User, error)
+	ConsumeOIDCExchangeCode(ctx context.Context, codeHash, browserBindingHash string, now time.Time) (User, error)
 
 	CreateRefreshToken(ctx context.Context, tok RefreshToken) error
 	// RotateRefreshToken serializes mutations by family_id, revokes the entire family
@@ -70,10 +76,30 @@ func NewMemoryRepository() *MemoryRepository {
 	}
 }
 
-// UpsertUserByEmail creates or updates a user keyed by normalized email.
-func (r *MemoryRepository) UpsertUserByEmail(_ context.Context, u User) (User, error) {
+// UpsertVerifiedEmailUser creates or updates a user verified by direct email ownership,
+// purging any untrusted OIDC identities and active sessions if the account was previously unverified.
+func (r *MemoryRepository) UpsertVerifiedEmailUser(_ context.Context, u User, now time.Time) (User, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+
+	if existingID, ok := r.usersByMail[u.Email]; ok {
+		existing := r.users[existingID]
+		if existing.EmailVerifiedAt == nil {
+			// Defend against pre-account hijacking by untrusted OIDC providers.
+			for k, ident := range r.identities {
+				if ident.UserID == existingID {
+					delete(r.identities, k)
+				}
+			}
+			for h, tok := range r.refreshToks {
+				if tok.UserID == existingID && tok.RevokedAt == nil {
+					t := now
+					tok.RevokedAt = &t
+					r.refreshToks[h] = tok
+				}
+			}
+		}
+	}
 	return r.upsertUserLocked(u), nil
 }
 
@@ -128,6 +154,9 @@ func (r *MemoryRepository) ResolveOrCreateOIDCUser(_ context.Context, candidate 
 	if _, emailExists := r.usersByMail[candidate.Email]; emailExists && !allowAutoLinkByEmail {
 		return User{}, ErrEmailLinkRequiresVerification
 	}
+	if !allowAutoLinkByEmail {
+		candidate.EmailVerifiedAt = nil
+	}
 
 	user := r.upsertUserLocked(candidate)
 	ident.UserID = user.ID
@@ -172,6 +201,14 @@ func (r *MemoryRepository) CreateAuthChallenge(_ context.Context, ch AuthChallen
 		}
 	}
 	r.challenges[ch.ID] = ch
+	return nil
+}
+
+// DeleteAuthChallenge deletes a challenge by ID (used to roll back on failed email delivery).
+func (r *MemoryRepository) DeleteAuthChallenge(_ context.Context, id uuid.UUID) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.challenges, id)
 	return nil
 }
 
@@ -266,8 +303,8 @@ func (r *MemoryRepository) SaveOIDCExchangeCode(_ context.Context, code OIDCExch
 	return nil
 }
 
-// ConsumeOIDCExchangeCode atomically consumes a single-use exchange code and returns the owning user.
-func (r *MemoryRepository) ConsumeOIDCExchangeCode(_ context.Context, codeHash string, now time.Time) (User, error) {
+// ConsumeOIDCExchangeCode atomically consumes a single-use exchange code bound to browserBindingHash.
+func (r *MemoryRepository) ConsumeOIDCExchangeCode(_ context.Context, codeHash, browserBindingHash string, now time.Time) (User, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -277,6 +314,9 @@ func (r *MemoryRepository) ConsumeOIDCExchangeCode(_ context.Context, codeHash s
 	}
 	delete(r.exchangeCodes, codeHash)
 	if !rec.ExpiresAt.After(now) {
+		return User{}, ErrInvalidExchangeCode
+	}
+	if subtle.ConstantTimeCompare([]byte(rec.BrowserBindingHash), []byte(browserBindingHash)) != 1 {
 		return User{}, ErrInvalidExchangeCode
 	}
 	u, exists := r.users[rec.UserID]

@@ -98,11 +98,19 @@ func New(cfg config.Config, log *zap.Logger) *Server {
 		e.Use(echomw.BodyLimit(cfg.BodyLimit))
 	}
 
+	allowCredentials := len(cfg.CORSAllowOrigins) > 0
+	for _, o := range cfg.CORSAllowOrigins {
+		if strings.TrimSpace(o) == "*" {
+			allowCredentials = false
+			break
+		}
+	}
 	e.Use(echomw.CORSWithConfig(echomw.CORSConfig{
-		AllowOrigins:  cfg.CORSAllowOrigins,
-		AllowMethods:  []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions},
-		AllowHeaders:  []string{echo.HeaderAccept, echo.HeaderAuthorization, echo.HeaderContentType, echo.HeaderXRequestID, "Idempotency-Key", "If-Match"},
-		ExposeHeaders: []string{echo.HeaderXRequestID, "ETag", "Location", "Link", "Retry-After", "X-RateLimit-Limit", "Idempotency-Replayed"},
+		AllowOrigins:     cfg.CORSAllowOrigins,
+		AllowCredentials: allowCredentials,
+		AllowMethods:     []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions},
+		AllowHeaders:     []string{echo.HeaderAccept, echo.HeaderAuthorization, echo.HeaderContentType, echo.HeaderXRequestID, "Idempotency-Key", "If-Match"},
+		ExposeHeaders:    []string{echo.HeaderXRequestID, "ETag", "Location", "Link", "Retry-After", "X-RateLimit-Limit", "Idempotency-Replayed"},
 	}))
 
 	// Edge IP ceiling (4x per-principal allowance so multiple authenticated users
