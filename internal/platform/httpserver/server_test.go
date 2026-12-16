@@ -279,3 +279,43 @@ func TestServerRateLimitingAPIAndAuth(t *testing.T) {
 	srv.Handler().ServeHTTP(healthRec, healthReq)
 	require.Equal(t, http.StatusOK, healthRec.Code)
 }
+
+func TestServerTrustProxyHeadersResistsXFFSpoofingAndEmitsHSTS(t *testing.T) {
+	cfg := config.Config{
+		AppEnv:             "production",
+		BodyLimit:          "1M",
+		CORSAllowOrigins:   []string{"https://app.tinwritescode.xyz"},
+		RequestTimeout:     5 * time.Second,
+		AuthRateLimitRPS:   1,
+		AuthRateLimitBurst: 1,
+		TrustProxyHeaders:  true,
+	}
+	srv := httpserver.New(cfg, zap.NewNop())
+	huma.Register(srv.API(), huma.Operation{
+		OperationID: "mock-token-proxy",
+		Method:      http.MethodPost,
+		Path:        "/api/v1/auth/token",
+	}, func(_ context.Context, _ *struct{}) (*struct{}, error) {
+		return nil, nil
+	})
+
+	// Simulate Railway CGNAT edge proxy (100.64.0.10) forwarding a client who tries to spoof
+	// different leftmost X-Forwarded-For IPs while the real client IP (203.0.113.5) stays rightmost.
+	req1 := httptest.NewRequest(http.MethodPost, "/api/v1/auth/token", nil)
+	req1.RemoteAddr = "100.64.0.10:44321"
+	req1.Header.Set("X-Forwarded-For", "1.2.3.4, 203.0.113.5")
+	req1.Header.Set("X-Forwarded-Proto", "https")
+	rec1 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec1, req1)
+	require.Equal(t, http.StatusNoContent, rec1.Code)
+	assert.Contains(t, rec1.Header().Get("Strict-Transport-Security"), "max-age=31536000")
+
+	// Different spoofed leftmost IP, SAME real client IP -> must hit the same rate-limit bucket (429).
+	req2 := httptest.NewRequest(http.MethodPost, "/api/v1/auth/token", nil)
+	req2.RemoteAddr = "100.64.0.10:44322"
+	req2.Header.Set("X-Forwarded-For", "5.6.7.8, 203.0.113.5")
+	req2.Header.Set("X-Forwarded-Proto", "https")
+	rec2 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec2, req2)
+	require.Equal(t, http.StatusTooManyRequests, rec2.Code)
+}

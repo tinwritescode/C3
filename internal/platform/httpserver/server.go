@@ -46,16 +46,21 @@ func New(cfg config.Config, log *zap.Logger) *Server {
 	e.HideBanner = true
 	e.HidePort = true
 	if cfg.TrustProxyHeaders {
-		// Trust X-Forwarded-For from reverse proxies (e.g., Railway edge) so clients
-		// do not share one IP rate-limit bucket behind the proxy.
-		e.IPExtractor = echo.ExtractIPFromXFFHeader()
+		// Trust X-Forwarded-For / X-Forwarded-Proto only from private, loopback, link-local,
+		// and RFC 6598 CGNAT (100.64.0.0/10, used by Railway edge proxies) hops so rightmost
+		// real client IPs cannot be spoofed by client-supplied leftmost XFF entries.
+		_, cgnat, _ := net.ParseCIDR("100.64.0.0/10")
+		proxyTrust := echo.TrustIPRange(cgnat)
+		e.IPExtractor = echo.ExtractIPFromXFFHeader(proxyTrust)
+		e.SchemeExtractor = echo.ExtractSchemeFromHeaders(proxyTrust)
 	} else {
 		e.IPExtractor = echo.ExtractIPDirect()
+		e.SchemeExtractor = echo.ExtractSchemeDirect()
 	}
 	e.HTTPErrorHandler = NewErrorHandler(log)
 
 	// Cross-cutting concerns wired once via Echo's well-maintained middleware.
-	// Log URIPath (never raw query string) so OIDC ?code=&state= never leak into logs.
+	// Log URIPath (never raw query string) so sensitive query parameters never leak into logs.
 	e.Use(echomw.RequestID())
 	e.Use(echomw.RequestLoggerWithConfig(echomw.RequestLoggerConfig{
 		LogURIPath:   true,
@@ -94,6 +99,16 @@ func New(cfg config.Config, log *zap.Logger) *Server {
 		},
 	}))
 
+	secureCfg := echomw.SecureConfig{
+		ContentTypeNosniff: "nosniff",
+		ReferrerPolicy:     "strict-origin-when-cross-origin",
+	}
+	if cfg.IsProduction() {
+		secureCfg.HSTSMaxAge = 31536000
+		secureCfg.HSTSExcludeSubdomains = true
+	}
+	e.Use(echomw.SecureWithConfig(secureCfg))
+
 	if cfg.BodyLimit != "" {
 		e.Use(echomw.BodyLimit(cfg.BodyLimit))
 	}
@@ -123,19 +138,10 @@ func New(cfg config.Config, log *zap.Logger) *Server {
 		}))
 	}
 
-	// Stricter IP-scoped rate limit dedicated to credential, OTP, OIDC, exchange, refresh, and logout endpoints
-	// (excludes read-only GET /api/v1/auth/oidc/providers metadata).
+	// Stricter IP-scoped rate limit dedicated to local token issuance (when enabled).
 	if cfg.AuthRateLimitRPS > 0 {
 		e.Use(NewRateLimiter(cfg.AuthRateLimitRPS, cfg.AuthRateLimitBurst, func(c echo.Context) bool {
-			p := c.Request().URL.Path
-			if p == "/api/v1/auth/oidc/providers" {
-				return true
-			}
-			return p != "/api/v1/auth/token" &&
-				p != "/api/v1/auth/refresh" &&
-				p != "/api/v1/auth/logout" &&
-				!strings.HasPrefix(p, "/api/v1/auth/passwordless/") &&
-				!strings.HasPrefix(p, "/api/v1/auth/oidc/")
+			return c.Request().URL.Path != "/api/v1/auth/token"
 		}))
 	}
 
@@ -147,7 +153,7 @@ func New(cfg config.Config, log *zap.Logger) *Server {
 
 	// OpenAPI 3.1 + modern Scalar docs UI (replaces legacy Swagger UI).
 	humaCfg := huma.DefaultConfig("C3 API", "1.0.0")
-	humaCfg.Info.Description = "Clean, idiomatic Go web architecture built with Echo v4, Huma v2 (OpenAPI 3.1 + Scalar), echo-jwt/v4, pgx/v5 + sqlc, and Uber Zap. Call POST /api/v1/auth/token to obtain a JWT and paste it into Scalar's bearerAuth box."
+	humaCfg.Info.Description = "Clean, idiomatic Go web architecture built with Echo v4, Huma v2 (OpenAPI 3.1 + Scalar), Clerk / Bearer JWT auth, pgx/v5 + sqlc, and Uber Zap. Paste a Clerk session JWT (or local dev JWT from POST /api/v1/auth/token when AUTH_PROVIDER=local) into Scalar's bearerAuth box."
 	humaCfg.OpenAPIPath = "/openapi"
 	humaCfg.DocsPath = "/docs"
 	humaCfg.DocsRenderer = huma.DocsRendererScalar
@@ -160,7 +166,7 @@ func New(cfg config.Config, log *zap.Logger) *Server {
 			Type:         "http",
 			Scheme:       "bearer",
 			BearerFormat: "JWT",
-			Description:  "JWT issued by POST /api/v1/auth/token. Paste only the raw token in Scalar.",
+			Description:  "Clerk session JWT (AUTH_PROVIDER=clerk) or local dev JWT from POST /api/v1/auth/token (AUTH_PROVIDER=local). Paste only the raw token in Scalar.",
 		},
 	}
 

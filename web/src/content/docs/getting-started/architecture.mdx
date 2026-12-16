@@ -19,17 +19,11 @@ C3 organizes code by **vertical feature slices** (`internal/note/`) plus shared 
   - config/ Typed env loading (caarlos0/env + prod JWT guard)
   - platform/
     - logger/ Uber Zap factory (dev vs prod)
-    - auth/ golang-jwt/v5 + echo-jwt/v4 + RequireBearerAuth
+    - auth/ Verifier seam (Clerk Go SDK v2 + local HS256) + echo-jwt/v4 + RequireBearerAuth
     - database/ pgxpool + goose/v3 advisory locks + Safe-Drop guard
     - httpserver/ Echo v4 + Huma v2 (OpenAPI 3.1 + Scalar + RateLimiter + RFC 9457)
     - idempotency/ Idempotency-Key middleware + PostgresStore (sqlc) + MemoryStore
-    - mailer/ Pluggable transactional email seam (LogSender, ResendSender, SMTPSender)
     - pagination/ Generic CursorPage[T] & OffsetPage[T] + opaque base64url cursor
-  - identity/ Vertical feature slice (Passwordless OTP/Magic Link, Google/OIDC PKCE, Refresh Rotation)
-    - sql/queries.sql Users, identities, hashed challenges, OIDC states & refresh tokens
-    - identitysql/ sqlc-generated type-safe pgx/v5 code (DO NOT EDIT)
-    - oidc.go OIDCProvider seam + CoreOSOIDCProvider (coreos/go-oidc/v3 + PKCE S256)
-    - model.go / repository.go / postgres_repository.go / service.go / handler.go
   - note/ Vertical feature slice (strict layer separation)
     - sql/queries.sql Raw PostgreSQL queries
     - notesql/ sqlc-generated type-safe pgx/v5 code (DO NOT EDIT)
@@ -43,11 +37,12 @@ C3 organizes code by **vertical feature slices** (`internal/note/`) plus shared 
   - 00001_create_notes.sql Initial schema migration
   - 00002_add_notes_version_and_idempotency.sql Notes version column & idempotency_keys table
   - 00003_add_notes_owner_and_idempotency_headers.sql Owner scoping index & replayable response headers
-  - 00004_add_users_oidc_passwordless_refresh.sql Users, OIDC identities/states, passwordless challenges & refresh tokens
+  - 00004_add_users_oidc_passwordless_refresh.sql Legacy self-hosted auth tables (deprecated in 00005)
+  - 00005_deprecate_self_hosted_auth_tables.sql Safe-Drop Phase 1 deprecation comments
   - DEPRECATED.md Two-phase Deprecate-before-Drop registry
 - web/ This interactive Astro Starlight docs app
 - docker-compose.yml Local PostgreSQL 16 + optional Adminer
-- sqlc.yaml Compiles migrations/ + SQL queries into notesql/, idemsql/ & identitysql/
+- sqlc.yaml Compiles migrations/ + SQL queries into notesql/ & idemsql/
 
 </FileTree>
 
@@ -87,13 +82,13 @@ note.Repository  ◄── interface seam owned by domain
     - **Interactive UI:** **Scalar** at `/docs` (replaces legacy Swagger UI)
   </TabItem>
   <TabItem label="Auth & Security">
-    - **OIDC & Passwordless:** `github.com/coreos/go-oidc/v3`, `golang.org/x/oauth2` (PKCE S256), unified Email OTP + Magic Link, RFC 9700 Refresh Token rotation
-    - **JWT Middleware:** `github.com/labstack/echo-jwt/v4` & `github.com/golang-jwt/jwt/v5`
+    - **Managed Auth (Production):** [`github.com/clerk/clerk-sdk-go/v2`](https://github.com/clerk/clerk-sdk-go) (`ClerkVerifier` with cached JWKS or static PEM key + `azp` allowlist)
+    - **JWT Middleware & Local Dev:** `github.com/labstack/echo-jwt/v4` & `github.com/golang-jwt/jwt/v5` behind `auth.Verifier`
     - **OpenAPI Integration:** `auth.RequireBearerAuth` emits `bearerAuth` security automatically
   </TabItem>
   <TabItem label="Data & Migrations">
     - **Driver & Pool:** `github.com/jackc/pgx/v5` (`pgxpool`)
-    - **Type-Safe SQL:** `sqlc` (`migrations/` + SQL queries → `notesql/`, `idemsql/` & `identitysql/`)
+    - **Type-Safe SQL:** `sqlc` (`migrations/` + SQL queries → `notesql/` & `idemsql/`)
     - **Auto Migrations:** `github.com/pressly/goose/v3` + Postgres session advisory lock
   </TabItem>
   <TabItem label="Core Tooling">

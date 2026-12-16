@@ -16,23 +16,20 @@ const (
 )
 
 // NewEchoJWTMiddleware configures github.com/labstack/echo-jwt/v4 to validate
-// Authorization: Bearer <token> headers using TokenManager.Parse and attach the
+// Authorization: Bearer <token> headers using Verifier.Verify and attach the
 // verified Principal to the request's standard context.Context.
-func NewEchoJWTMiddleware(tm *TokenManager) echo.MiddlewareFunc {
+func NewEchoJWTMiddleware(verifier Verifier) echo.MiddlewareFunc {
 	return echojwt.WithConfig(echojwt.Config{
 		ContextKey: echoUserContextKey,
-		ParseTokenFunc: func(_ echo.Context, rawToken string) (any, error) {
-			return tm.Parse(rawToken)
+		ParseTokenFunc: func(c echo.Context, rawToken string) (any, error) {
+			return verifier.Verify(c.Request().Context(), rawToken)
 		},
 		SuccessHandler: func(c echo.Context) {
-			claims, ok := c.Get(echoUserContextKey).(*Claims)
-			if !ok || claims == nil {
+			principal, ok := c.Get(echoUserContextKey).(Principal)
+			if !ok || principal.UserID == "" {
 				return
 			}
-			ctx := ContextWithPrincipal(c.Request().Context(), Principal{
-				UserID: claims.Subject,
-				Role:   claims.Role,
-			})
+			ctx := ContextWithPrincipal(c.Request().Context(), principal)
 			c.SetRequest(c.Request().WithContext(ctx))
 		},
 		ErrorHandler: func(c echo.Context, _ error) error {
@@ -47,10 +44,10 @@ func NewEchoJWTMiddleware(tm *TokenManager) echo.MiddlewareFunc {
 //   - Automatically annotates every registered operation with OpenAPI 3.1
 //     `security: [{"bearerAuth": []}]` so Scalar /docs displays the lock icon
 //     and attaches the Bearer token on Try-It-Out requests.
-//   - Enforces github.com/labstack/echo-jwt/v4 on every incoming request, returning
-//     RFC 9457 Problem Details 401 on missing/invalid/expired tokens and propagating
-//     the authenticated Principal into ctx for handlers.
-func RequireBearerAuth(api huma.API, tm *TokenManager, prefixes ...string) *huma.Group {
+//   - Enforces github.com/labstack/echo-jwt/v4 on every incoming request using the
+//     configured Verifier (Clerk or local HS256), returning RFC 9457 Problem Details
+//     401 on missing/invalid/expired tokens and propagating Principal into ctx.
+func RequireBearerAuth(api huma.API, verifier Verifier, prefixes ...string) *huma.Group {
 	group := huma.NewGroup(api, prefixes...)
 
 	group.UseSimpleModifier(func(op *huma.Operation) {
@@ -59,7 +56,7 @@ func RequireBearerAuth(api huma.API, tm *TokenManager, prefixes ...string) *huma
 		})
 	})
 
-	echoMW := NewEchoJWTMiddleware(tm)
+	echoMW := NewEchoJWTMiddleware(verifier)
 	group.UseMiddleware(func(ctx huma.Context, next func(huma.Context)) {
 		ec := humaecho.UnwrapV4(ctx)
 

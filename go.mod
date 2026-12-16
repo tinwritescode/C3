@@ -4,7 +4,7 @@ go 1.26.10
 
 require (
 	github.com/caarlos0/env/v11 v11.4.2
-	github.com/coreos/go-oidc/v3 v3.22.0
+	github.com/clerk/clerk-sdk-go/v2 v2.11.1
 	github.com/danielgtaylor/huma/v2 v2.41.0
 	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/google/uuid v1.6.0
@@ -15,7 +15,6 @@ require (
 	github.com/pressly/goose/v3 v3.30.2
 	github.com/stretchr/testify v1.12.1
 	go.uber.org/zap v1.28.0
-	golang.org/x/oauth2 v0.38.0
 	golang.org/x/time v0.16.0
 )
 

@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+// DEPRECATED(00005): self-hosted identity replaced by Clerk — safe to drop in next release
 type AuthChallenge struct {
 	ID             uuid.UUID
 	Email          string
@@ -48,6 +49,7 @@ type Note struct {
 	OwnerID   string
 }
 
+// DEPRECATED(00005): self-hosted identity replaced by Clerk — safe to drop in next release
 type OidcAuthState struct {
 	StateHash          string
 	Provider           string
@@ -59,6 +61,7 @@ type OidcAuthState struct {
 	CreatedAt          time.Time
 }
 
+// DEPRECATED(00005): self-hosted identity replaced by Clerk — safe to drop in next release
 type OidcExchangeCode struct {
 	CodeHash           string
 	UserID             uuid.UUID
@@ -67,6 +70,7 @@ type OidcExchangeCode struct {
 	CreatedAt          time.Time
 }
 
+// DEPRECATED(00005): self-hosted identity replaced by Clerk — safe to drop in next release
 type RefreshToken struct {
 	ID           uuid.UUID
 	FamilyID     uuid.UUID
@@ -78,6 +82,7 @@ type RefreshToken struct {
 	CreatedAt    time.Time
 }
 
+// DEPRECATED(00005): self-hosted identity replaced by Clerk — safe to drop in next release
 type User struct {
 	ID              uuid.UUID
 	Email           string
@@ -88,6 +93,7 @@ type User struct {
 	UpdatedAt       time.Time
 }
 
+// DEPRECATED(00005): self-hosted identity replaced by Clerk — safe to drop in next release
 type UserIdentity struct {
 	ID              uuid.UUID
 	UserID          uuid.UUID
