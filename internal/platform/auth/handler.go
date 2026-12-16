@@ -36,10 +36,15 @@ type meOutput struct {
 	Body Principal
 }
 
-// RegisterRoutes mounts:
-//   - POST /api/v1/auth/token (public): issues a JWT bearer token for testing in Scalar /docs.
-//   - GET  /api/v1/auth/me    (BearerAuth): verifies the caller's token and returns their Principal.
+// RegisterRoutes mounts both the local dev token issuer and GET /api/v1/auth/me.
+// Used when AUTH_PROVIDER=local.
 func RegisterRoutes(api huma.API, tm *TokenManager, creds DemoCredentials, log *zap.Logger) {
+	RegisterLocalTokenRoute(api, tm, creds, log)
+	RegisterMeRoute(api, tm)
+}
+
+// RegisterLocalTokenRoute mounts POST /api/v1/auth/token (public) for local dev/Scalar testing.
+func RegisterLocalTokenRoute(api huma.API, tm *TokenManager, creds DemoCredentials, log *zap.Logger) {
 	if log == nil {
 		log = zap.NewNop()
 	}
@@ -49,8 +54,8 @@ func RegisterRoutes(api huma.API, tm *TokenManager, creds DemoCredentials, log *
 		OperationID: "issue-token",
 		Method:      http.MethodPost,
 		Path:        "/token",
-		Summary:     "Issue JWT access token",
-		Description: "Authenticates credentials and returns a Bearer JWT you can paste into Scalar's Auth panel to call protected endpoints.",
+		Summary:     "Issue local dev JWT access token",
+		Description: "Authenticates local demo credentials and returns an HS256 Bearer JWT for local development and Scalar testing (not mounted when AUTH_PROVIDER=clerk).",
 		Tags:        []string{"Auth"},
 	}, func(_ context.Context, input *tokenInput) (*tokenOutput, error) {
 		if creds.Username == "" || creds.Password == "" {
@@ -77,14 +82,17 @@ func RegisterRoutes(api huma.API, tm *TokenManager, creds DemoCredentials, log *
 		resp.Body.ExpiresIn = expiresIn
 		return resp, nil
 	})
+}
 
-	protectedGroup := RequireBearerAuth(api, tm, "/api/v1/auth")
+// RegisterMeRoute mounts GET /api/v1/auth/me (BearerAuth) for any Verifier (Clerk or local JWT).
+func RegisterMeRoute(api huma.API, verifier Verifier) {
+	protectedGroup := RequireBearerAuth(api, verifier, "/api/v1/auth")
 	huma.Register(protectedGroup, huma.Operation{
 		OperationID: "auth-me",
 		Method:      http.MethodGet,
 		Path:        "/me",
 		Summary:     "Get current authenticated principal",
-		Description: "Returns the user_id and role decoded from the Bearer JWT.",
+		Description: "Returns the user_id and role decoded from the verified Bearer JWT.",
 		Tags:        []string{"Auth"},
 	}, func(ctx context.Context, _ *struct{}) (*meOutput, error) {
 		principal, ok := PrincipalFromContext(ctx)

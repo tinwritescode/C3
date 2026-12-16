@@ -27,8 +27,8 @@ Instead of hand-rolling HTTP routers, JWT parsers, loggers, or raw `rows.Scan` l
   <Card title="Echo v4 + Huma v2 + Scalar" icon="rocket">
     One Go struct acts as the single source of truth for request binding, JSON Schema validation, RFC 9457 Problem Details errors, OpenAPI 3.1, and interactive **Scalar** docs at `/docs`.
   </Card>
-  <Card title="JWT Auth (echo-jwt/v4)" icon="approve-check-circle">
-    `auth.RequireBearerAuth` enforces HS256 JWT validation AND automatically annotates OpenAPI 3.1 `bearerAuth` so you can test protected endpoints live inside Scalar.
+  <Card title="Clerk & Bearer JWT Auth" icon="approve-check-circle">
+    `auth.RequireBearerAuth` enforces Clerk (`clerk-sdk-go/v2`) or local dev JWT validation behind a narrow `auth.Verifier` seam AND automatically annotates OpenAPI 3.1 `bearerAuth` for Scalar.
   </Card>
   <Card title="PostgreSQL + sqlc + goose/v3" icon="seti:db">
     Compile SQL queries into type-safe Go code with `sqlc`, auto-migrate safely on startup with Postgres advisory locks, and block unsafe `DROP TABLE` migrations in CI.

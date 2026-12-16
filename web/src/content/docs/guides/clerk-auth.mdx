@@ -1,0 +1,154 @@
+---
+title: Managed Authentication with Clerk
+description: Offload Google OAuth, Passwordless OTP/Magic Links, MFA, passkeys, and session lifecycle to Clerk while keeping C3 domain slices 100% SDK-agnostic.
+---
+
+import { Steps, Aside, Tabs, TabItem, Badge } from '@astrojs/starlight/components';
+
+<Badge text="Clerk Go SDK v2" variant="tip" /> <Badge text="RS256 JWKS" variant="note" /> <Badge text="Zero Domain Lock-in" variant="success" />
+
+Rather than maintaining custom OAuth/OIDC callbacks, email OTP delivery, refresh-token rotation tables, and account-linking security edge cases inside your Go API, **C3 delegates authentication to [Clerk](https://clerk.com)** via [`github.com/clerk/clerk-sdk-go/v2`](https://github.com/clerk/clerk-sdk-go) behind a single narrow interface (`auth.Verifier`).
+
+---
+
+## 1. Why C3 Uses a Narrow `auth.Verifier` Seam
+
+```text
+Frontend (Next.js / React / Mobile / Scalar)
+   │  Authorization: Bearer <Clerk Session JWT>
+   ▼
+Echo v4 + echo-jwt/v4  ──►  auth.Verifier (interface)
+                               ├── auth.ClerkVerifier  (production: clerk-sdk-go/v2 + cached JWKS)
+                               └── auth.TokenManager   (local dev/tests: HS256 JWT)
+   │  auth.ContextWithPrincipal(ctx, Principal{UserID, Role})
+   ▼
+note.Handler  ──►  note.Service  ──►  note.PostgresRepository
+(Zero Clerk, Echo-JWT, or OAuth imports anywhere in internal/note/)
+```
+
+- **Zero Auth Boilerplate in Go:** Google Sign-In, Email OTP, Magic Links, Passkeys, MFA, Organizations, and session revocation are configured in the Clerk Dashboard in minutes instead of thousands of lines of custom Go + SQL.
+- **Zero Lock-In for Business Logic:** Feature slices like `internal/note/` only read `auth.PrincipalFromContext(ctx)` (`UserID` + `Role`). Swapping between local dev JWTs (`AUTH_PROVIDER=local`) and Clerk (`AUTH_PROVIDER=clerk`) touches **zero lines** in `internal/note/`.
+- **Fast Serverless Verification:** `ClerkVerifier` uses `clerk-sdk-go/v2/http.WithHeaderAuthorization`, which caches your Clerk instance's RS256 JWKS in memory for 1 hour (with automatic refresh on key rotation) — or verifies **100% networklessly** when `CLERK_JWT_KEY` is provided.
+
+---
+
+## 2. Step-by-Step Setup with Clerk
+
+<Steps>
+
+1. **Create or Select a Clerk Application**
+
+   Open the [Clerk Dashboard](https://dashboard.clerk.com/) and choose your application (enable **Google**, **Email verification code / link**, or any other sign-in methods under **User & Authentication**).
+
+2. **Copy Your Backend Secret Key**
+
+   Navigate to **Configure → API Keys** and copy your **Secret key** (`sk_test_...` for development, `sk_live_...` for production).
+
+   <Aside type="caution" title="Never Expose CLERK_SECRET_KEY in Frontend Code">
+     Keep `CLERK_SECRET_KEY` strictly on the Go backend (`c3-api` environment variables / Railway Secrets). Frontends only ever receive `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` (`pk_...`).
+   </Aside>
+
+3. **Configure `c3-api` Environment Variables**
+
+   <Tabs>
+     <TabItem label="JWKS Mode (Recommended)">
+       ```dotenv
+       AUTH_PROVIDER=clerk
+       CLERK_SECRET_KEY=sk_live_...
+       # Optional: lock Clerk JWTs to your frontend origin(s) via the "azp" claim
+       CLERK_AUTHORIZED_PARTIES=https://app.tinwritescode.xyz,http://localhost:3000
+       ```
+     </TabItem>
+     <TabItem label="Networkless PEM Key Mode (Zero Cold-Start Fetch)">
+       Copy the **JWKS Public Key** from **Clerk Dashboard → API Keys → Show JWT public key**:
+
+       ```dotenv
+       AUTH_PROVIDER=clerk
+       CLERK_JWT_KEY="-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqh...\n-----END PUBLIC KEY-----"
+       CLERK_AUTHORIZED_PARTIES=https://app.tinwritescode.xyz
+       ```
+     </TabItem>
+     <TabItem label="Local Dev Mode (No Account Needed)">
+       ```dotenv
+       AUTH_PROVIDER=local
+       AUTH_DEMO_ENABLED=true
+       AUTH_DEMO_USERNAME=demo
+       AUTH_DEMO_PASSWORD=demo1234
+       ```
+     </TabItem>
+   </Tabs>
+
+4. **Start `c3-api` & Verify a Clerk Session Token**
+
+   When `AUTH_PROVIDER=clerk`, C3 automatically hides `POST /api/v1/auth/token` from OpenAPI and validates every protected route against Clerk:
+
+   ```bash
+   # Obtain a short-lived Clerk session JWT from your frontend (`await getToken()`)
+   # or Clerk Dashboard -> Sessions -> Create test token, then call C3:
+   curl -i "https://c3-api.tinwritescode.xyz/api/v1/auth/me" \
+     -H "Authorization: Bearer $CLERK_SESSION_JWT"
+   ```
+
+   Expected `200 OK`:
+   ```json
+   {
+     "user_id": "user_2abc123...",
+     "role": "member"
+   }
+   ```
+
+   If the user belongs to an active Clerk Organization, `ClerkVerifier` automatically maps Clerk's `org_role` (e.g., `org:admin`) into `Principal.Role`.
+
+</Steps>
+
+---
+
+## 3. Calling C3 from a Frontend (Next.js / React / SPA)
+
+Pass the Clerk session JWT in the `Authorization` header (and configure `CORS_ALLOW_ORIGINS` on `c3-api` to match your frontend origin):
+
+```ts
+const token = await getToken(); // from useAuth() or auth() in @clerk/nextjs
+
+const res = await fetch('https://c3-api.tinwritescode.xyz/api/v1/notes', {
+  method: 'POST',
+  headers: {
+    Authorization: `Bearer ${token}`,
+    'Content-Type': 'application/json',
+    'Idempotency-Key': crypto.randomUUID(),
+  },
+  body: JSON.stringify({
+    title: 'Hello from Clerk + C3',
+    body: 'Scoped automatically to my Clerk user_id.',
+  }),
+});
+```
+
+---
+
+## 4. Security Checklist Built Into `ClerkVerifier`
+
+- **Algorithm & Signature Pinning:** Enforced by `clerk-sdk-go/v2` (`alg` header must match the JWK's `alg` and key type).
+- **Issuer Validation:** Rejects non-Clerk issuers (`https://clerk.*` / `*.clerk.accounts.*`, or your explicit `CLERK_PROXY_URL`).
+- **Authorized Party (`azp`) Allowlist:** When `CLERK_AUTHORIZED_PARTIES` is set, tokens missing `azp` or issued for any unlisted origin are rejected with `401 Unauthorized`.
+- **Fail-Fast Startup:** `config.Load()` refuses to boot if `AUTH_PROVIDER=clerk` is missing both `CLERK_SECRET_KEY` and `CLERK_JWT_KEY`, or if `AUTH_PROVIDER` is unrecognized.
+- **RFC 6750 + RFC 9457 Errors:** Failed verifications return `401 Unauthorized` with `WWW-Authenticate: Bearer realm="c3-api"` and `application/problem+json`.
+
+---
+
+## 5. Safe Schema Evolution Note
+
+Replacing self-hosted auth tables (`users`, `user_identities`, `auth_challenges`, `oidc_auth_states`, `oidc_exchange_codes`, `refresh_tokens`) follows C3's **Expand–Contract Safe-Drop** policy:
+
+1. Migration `00005_deprecate_self_hosted_auth_tables.sql` marks all 6 legacy tables as `DEPRECATED` with `COMMENT ON TABLE` (zero `DROP TABLE` during code removal) and logs them in `migrations/DEPRECATED.md`.
+2. Once every environment runs the Clerk release cleanly, a follow-up `00006` migration drops them safely using the `-- safe-drop: deprecated-in=00005 confirmed-unused-in-all-envs` guard header.
+
+---
+
+## Files to Study
+
+- `internal/platform/auth/jwt.go` — narrow `auth.Verifier` interface + `Principal` + local `TokenManager`
+- `internal/platform/auth/clerk.go` — `ClerkVerifier` adapter on `clerk-sdk-go/v2`
+- `internal/platform/auth/clerk_test.go` — offline RS256 JWKS cache, `azp`, issuer, PEM key & HTTP flow tests
+- `internal/platform/auth/middleware.go` — `RequireBearerAuth` (single DRY seam for Echo + Huma OpenAPI 3.1)
+- `cmd/api/main.go` — `wireAuth` switching between Clerk and local dev JWTs

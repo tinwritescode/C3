@@ -34,4 +34,9 @@ Therefore, removing any table or column is ALWAYS a **two-release process**:
 
 | Object (Table / Column) | Deprecated In Migration | Code Removed In Release | Target Drop Release | Notes |
 |---|---|---|---|---|
-| *(none yet)* | — | — | — | — |
+| `users` | `00005_deprecate_self_hosted_auth_tables.sql` | Clerk auth migration (PR #4) | Next release (`00006+`) | Replaced by managed Clerk auth (`github.com/clerk/clerk-sdk-go/v2`) |
+| `user_identities` | `00005_deprecate_self_hosted_auth_tables.sql` | Clerk auth migration (PR #4) | Next release (`00006+`) | Replaced by managed Clerk auth |
+| `auth_challenges` | `00005_deprecate_self_hosted_auth_tables.sql` | Clerk auth migration (PR #4) | Next release (`00006+`) | Replaced by managed Clerk auth |
+| `oidc_auth_states` | `00005_deprecate_self_hosted_auth_tables.sql` | Clerk auth migration (PR #4) | Next release (`00006+`) | Replaced by managed Clerk auth |
+| `oidc_exchange_codes` | `00005_deprecate_self_hosted_auth_tables.sql` | Clerk auth migration (PR #4) | Next release (`00006+`) | Replaced by managed Clerk auth |
+| `refresh_tokens` | `00005_deprecate_self_hosted_auth_tables.sql` | Clerk auth migration (PR #4) | Next release (`00006+`) | Replaced by managed Clerk auth |

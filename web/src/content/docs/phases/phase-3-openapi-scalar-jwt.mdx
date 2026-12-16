@@ -62,7 +62,7 @@ import { Steps, Aside, Tabs, TabItem, Badge } from '@astrojs/starlight/component
    `internal/platform/auth/middleware.go` combines `github.com/labstack/echo-jwt/v4` with Huma's `UseSimpleModifier` and `UseMiddleware`:
 
    ```go title="internal/platform/auth/middleware.go"
-   func RequireBearerAuth(api huma.API, tm *TokenManager, prefixes ...string) *huma.Group {
+   func RequireBearerAuth(api huma.API, verifier Verifier, prefixes ...string) *huma.Group {
        group := huma.NewGroup(api, prefixes...)
 
        // 1. Automatically document bearerAuth in OpenAPI 3.1 & Scalar UI
@@ -70,8 +70,8 @@ import { Steps, Aside, Tabs, TabItem, Badge } from '@astrojs/starlight/component
            op.Security = append(op.Security, map[string][]string{BearerSchemeName: {}})
        })
 
-       // 2. Enforce echo-jwt/v4 on every request in this group
-       echoMW := NewEchoJWTMiddleware(tm)
+       // 2. Enforce echo-jwt/v4 with any Verifier (Clerk or local HS256) on every request
+       echoMW := NewEchoJWTMiddleware(verifier)
        group.UseMiddleware(func(ctx huma.Context, next func(huma.Context)) {
            ec := humaecho.UnwrapV4(ctx)
            // ... validates Bearer JWT via echo-jwt/v4 and propagates Principal into ctx
@@ -80,8 +80,8 @@ import { Steps, Aside, Tabs, TabItem, Badge } from '@astrojs/starlight/component
    }
    ```
 
-   <Aside type="tip" title="Zero JWT Library Imports Inside Feature Slices">
-     In `cmd/api/main.go`, you simply call `protectedAPI := auth.RequireBearerAuth(srv.API(), tokenManager)` and pass `protectedAPI` to `noteHandler.RegisterRoutes(protectedAPI)`. `note.Handler` only reads the verified caller via `auth.PrincipalFromContext(ctx)`, while `model.go`, `repository.go`, and `service.go` have zero auth or JWT imports!
+   <Aside type="tip" title="Zero Auth SDK Imports Inside Feature Slices">
+     In `cmd/api/main.go`, `wireAuth` returns a narrow `auth.Verifier` (`ClerkVerifier` in production or `TokenManager` in local dev), passes it into `protectedAPI := auth.RequireBearerAuth(srv.API(), verifier)`, and mounts `noteHandler.RegisterRoutes(protectedAPI)`. `note.Handler` only reads `auth.PrincipalFromContext(ctx)`, while `model.go`, `repository.go`, and `service.go` have zero auth, Clerk, or JWT imports! See the [Managed Auth with Clerk](/guides/clerk-auth/) guide for production setup.
    </Aside>
 
 3. **Test Live Inside Scalar `/docs`**
@@ -98,6 +98,8 @@ import { Steps, Aside, Tabs, TabItem, Badge } from '@astrojs/starlight/component
 ## Files to Study
 
 - `internal/platform/auth/jwt.go`
+- `internal/platform/auth/clerk.go`
+- `internal/platform/auth/clerk_test.go`
 - `internal/platform/auth/middleware.go`
 - `internal/platform/auth/handler.go`
 - `internal/platform/auth/auth_test.go`

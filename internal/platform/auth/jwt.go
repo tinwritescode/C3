@@ -1,6 +1,7 @@
-// Package auth provides JWT authentication built on github.com/labstack/echo-jwt/v4
-// and github.com/golang-jwt/jwt/v5, paired with OpenAPI 3.1 BearerAuth integration
-// for Huma v2 and Scalar UI.
+// Package auth provides Bearer JWT authentication built on github.com/labstack/echo-jwt/v4
+// with pluggable verifiers (Clerk via github.com/clerk/clerk-sdk-go/v2 or local HS256 via
+// github.com/golang-jwt/jwt/v5), paired with OpenAPI 3.1 BearerAuth integration for Huma v2
+// and Scalar UI.
 package auth
 
 import (
@@ -18,10 +19,16 @@ import (
 const BearerSchemeName = "bearerAuth"
 
 // Principal represents the authenticated caller extracted from a verified JWT.
-// Handlers read it from standard context.Context without importing echo or jwt.
+// Handlers read it from standard context.Context without importing echo, jwt, or Clerk SDKs.
 type Principal struct {
-	UserID string `json:"user_id" example:"demo" doc:"Authenticated subject identifier"`
+	UserID string `json:"user_id" example:"user_2abc123" doc:"Authenticated subject identifier"`
 	Role   string `json:"role" example:"member" doc:"Assigned authorization role"`
+}
+
+// Verifier validates a raw Bearer JWT and returns the authenticated Principal.
+// Both ClerkVerifier (production) and TokenManager (local dev/tests) implement this seam.
+type Verifier interface {
+	Verify(ctx context.Context, rawToken string) (Principal, error)
 }
 
 type principalContextKey struct{}
@@ -121,4 +128,20 @@ func (m *TokenManager) Parse(rawToken string) (*Claims, error) {
 		return nil, errors.New("invalid jwt claims")
 	}
 	return claims, nil
+}
+
+// Verify implements Verifier for local HS256 JWT tokens.
+func (m *TokenManager) Verify(_ context.Context, rawToken string) (Principal, error) {
+	claims, err := m.Parse(rawToken)
+	if err != nil {
+		return Principal{}, err
+	}
+	role := claims.Role
+	if role == "" {
+		role = "member"
+	}
+	return Principal{
+		UserID: claims.Subject,
+		Role:   role,
+	}, nil
 }

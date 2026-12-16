@@ -11,14 +11,22 @@ import (
 	"github.com/joho/godotenv"
 )
 
+const (
+	// AuthProviderLocal verifies HS256 JWTs issued locally via POST /api/v1/auth/token
+	// (default for zero-setup local development and Scalar testing).
+	AuthProviderLocal = "local"
+	// AuthProviderClerk verifies session JWTs issued by Clerk using github.com/clerk/clerk-sdk-go/v2.
+	AuthProviderClerk = "clerk"
+)
+
 // DefaultJWTSecret is a local-development fallback secret.
-// Production startup rejects this value so weak defaults never reach prod.
+// Production startup rejects this value when AUTH_PROVIDER=local so weak defaults never reach prod.
 const DefaultJWTSecret = "dev-only-change-me-in-production-32bytes"
 
 // MinProductionJWTSecretBytes enforces RFC 7518 §3.2 (HS256 requires at least 256 bits / 32 bytes).
 const MinProductionJWTSecretBytes = 32
 
-// Config holds all runtime settings for the HTTP service, JWT auth, and PostgreSQL pool.
+// Config holds all runtime settings for the HTTP service, authentication, and PostgreSQL pool.
 type Config struct {
 	AppEnv             string        `env:"APP_ENV" envDefault:"development"`
 	Addr               string        `env:"ADDR" envDefault:":8080"`
@@ -37,44 +45,22 @@ type Config struct {
 	TrustProxyHeaders  bool          `env:"TRUST_PROXY_HEADERS" envDefault:"false"`
 	IdempotencyTTL     time.Duration `env:"IDEMPOTENCY_TTL" envDefault:"24h"`
 
-	// JWT & authentication settings (echo-jwt/v4 + golang-jwt/jwt/v5 + OIDC + Passwordless).
-	JWTSecret                  string        `env:"JWT_SECRET" envDefault:"dev-only-change-me-in-production-32bytes"`
-	JWTIssuer                  string        `env:"JWT_ISSUER" envDefault:"c3-api"`
-	JWTTTL                     time.Duration `env:"JWT_TTL" envDefault:"1h"`
-	RefreshTokenTTL            time.Duration `env:"REFRESH_TOKEN_TTL" envDefault:"720h"`
-	PasswordlessTTL            time.Duration `env:"PASSWORDLESS_TTL" envDefault:"10m"`
-	PasswordlessMaxAttempts    int32         `env:"PASSWORDLESS_MAX_ATTEMPTS" envDefault:"5"`
-	PasswordlessResendCooldown time.Duration `env:"PASSWORDLESS_RESEND_COOLDOWN" envDefault:"60s"`
-	PublicBaseURL              string        `env:"PUBLIC_BASE_URL" envDefault:"http://localhost:8080"`
-	FrontendBaseURL            string        `env:"FRONTEND_BASE_URL" envDefault:"http://localhost:4321"`
-	AuthDemoEnabled            bool          `env:"AUTH_DEMO_ENABLED" envDefault:"false"`
-	AuthDemoUsername           string        `env:"AUTH_DEMO_USERNAME" envDefault:"demo"`
-	AuthDemoPassword           string        `env:"AUTH_DEMO_PASSWORD" envDefault:"demo1234"`
+	// Authentication provider ("clerk" for managed auth or "local" for zero-setup dev HS256 JWTs).
+	AuthProvider string `env:"AUTH_PROVIDER" envDefault:"local"`
 
-	// OpenID Connect (OIDC Core 1.0 + OAuth 2.1 PKCE S256) settings.
-	// Leave client ID/secret empty until credentials are provisioned; C3 boots cleanly
-	// and automatically enables each provider as soon as its credentials are configured.
-	OIDCStateTTL               time.Duration `env:"OIDC_STATE_TTL" envDefault:"10m"`
-	OIDCAllowedRedirectOrigins []string      `env:"OIDC_ALLOWED_REDIRECT_ORIGINS" envSeparator:","`
-	OIDCGoogleClientID         string        `env:"OIDC_GOOGLE_CLIENT_ID"`
-	OIDCGoogleClientSecret     string        `env:"OIDC_GOOGLE_CLIENT_SECRET"`
-	OIDCGoogleRedirectURL      string        `env:"OIDC_GOOGLE_REDIRECT_URL"`
-	OIDCCustomName             string        `env:"OIDC_CUSTOM_NAME"`
-	OIDCCustomIssuerURL        string        `env:"OIDC_CUSTOM_ISSUER_URL"`
-	OIDCCustomClientID         string        `env:"OIDC_CUSTOM_CLIENT_ID"`
-	OIDCCustomClientSecret     string        `env:"OIDC_CUSTOM_CLIENT_SECRET"`
-	OIDCCustomRedirectURL      string        `env:"OIDC_CUSTOM_REDIRECT_URL"`
-	OIDCCustomTrustEmailLink   bool          `env:"OIDC_CUSTOM_TRUST_EMAIL_LINK" envDefault:"false"`
+	// Clerk managed authentication settings (used when AUTH_PROVIDER=clerk).
+	ClerkSecretKey         string   `env:"CLERK_SECRET_KEY"`
+	ClerkJWTKey            string   `env:"CLERK_JWT_KEY"`
+	ClerkAuthorizedParties []string `env:"CLERK_AUTHORIZED_PARTIES" envSeparator:","`
+	ClerkProxyURL          string   `env:"CLERK_PROXY_URL"`
 
-	// Pluggable transactional email settings for Passwordless OTP / Magic Link delivery.
-	MailerProvider       string `env:"MAILER_PROVIDER" envDefault:"log"`
-	MailerAllowLogInProd bool   `env:"MAILER_ALLOW_LOG_IN_PROD" envDefault:"false"`
-	MailerFrom           string `env:"MAILER_FROM" envDefault:"C3 Auth <no-reply@c3.local>"`
-	ResendAPIKey         string `env:"RESEND_API_KEY"`
-	SMTPHost             string `env:"SMTP_HOST"`
-	SMTPPort             int    `env:"SMTP_PORT" envDefault:"587"`
-	SMTPUsername         string `env:"SMTP_USERNAME"`
-	SMTPPassword         string `env:"SMTP_PASSWORD"`
+	// Local HS256 JWT settings (used when AUTH_PROVIDER=local).
+	JWTSecret        string        `env:"JWT_SECRET" envDefault:"dev-only-change-me-in-production-32bytes"`
+	JWTIssuer        string        `env:"JWT_ISSUER" envDefault:"c3-api"`
+	JWTTTL           time.Duration `env:"JWT_TTL" envDefault:"1h"`
+	AuthDemoEnabled  bool          `env:"AUTH_DEMO_ENABLED" envDefault:"false"`
+	AuthDemoUsername string        `env:"AUTH_DEMO_USERNAME" envDefault:"demo"`
+	AuthDemoPassword string        `env:"AUTH_DEMO_PASSWORD" envDefault:"demo1234"`
 
 	// PostgreSQL & startup migration settings.
 	DatabaseURL       string        `env:"DATABASE_URL" envDefault:"postgres://postgres:postgres@localhost:5432/c3?sslmode=disable"`
@@ -96,15 +82,23 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, fmt.Errorf("parse config from env: %w", err)
 	}
-	cfg.MailerProvider = strings.ToLower(strings.TrimSpace(cfg.MailerProvider))
-	if cfg.IsProduction() {
-		if cfg.JWTSecret == "" || cfg.JWTSecret == DefaultJWTSecret || len(cfg.JWTSecret) < MinProductionJWTSecretBytes {
-			return Config{}, fmt.Errorf("JWT_SECRET must be set to a strong secret of at least %d bytes in production", MinProductionJWTSecretBytes)
+
+	cfg.AuthProvider = strings.ToLower(strings.TrimSpace(cfg.AuthProvider))
+	switch cfg.AuthProvider {
+	case AuthProviderClerk:
+		if strings.TrimSpace(cfg.ClerkSecretKey) == "" && strings.TrimSpace(cfg.ClerkJWTKey) == "" {
+			return Config{}, fmt.Errorf("AUTH_PROVIDER=clerk requires CLERK_SECRET_KEY or CLERK_JWT_KEY")
 		}
-		if (cfg.MailerProvider == "" || cfg.MailerProvider == "log") && !cfg.MailerAllowLogInProd {
-			return Config{}, fmt.Errorf("MAILER_PROVIDER=log is disabled in production to prevent OTP/magic-link log leakage (configure resend/smtp, or set MAILER_ALLOW_LOG_IN_PROD=true only for non-sensitive demos)")
+	case AuthProviderLocal:
+		if cfg.IsProduction() {
+			if cfg.JWTSecret == "" || cfg.JWTSecret == DefaultJWTSecret || len(cfg.JWTSecret) < MinProductionJWTSecretBytes {
+				return Config{}, fmt.Errorf("JWT_SECRET must be set to a strong secret of at least %d bytes in production", MinProductionJWTSecretBytes)
+			}
 		}
+	default:
+		return Config{}, fmt.Errorf("unsupported AUTH_PROVIDER %q (expected %q or %q)", cfg.AuthProvider, AuthProviderClerk, AuthProviderLocal)
 	}
+
 	return cfg, nil
 }
 
