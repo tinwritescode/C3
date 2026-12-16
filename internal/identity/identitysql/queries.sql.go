@@ -160,13 +160,14 @@ func (q *Queries) DeleteAuthChallengeByID(ctx context.Context, id uuid.UUID) err
 	return err
 }
 
-const deleteUserIdentitiesByUserID = `-- name: DeleteUserIdentitiesByUserID :exec
-DELETE FROM user_identities
-WHERE user_id = $1
+const deleteUnverifiedUserByID = `-- name: DeleteUnverifiedUserByID :exec
+DELETE FROM users
+WHERE id = $1
+  AND email_verified_at IS NULL
 `
 
-func (q *Queries) DeleteUserIdentitiesByUserID(ctx context.Context, userID uuid.UUID) error {
-	_, err := q.db.Exec(ctx, deleteUserIdentitiesByUserID, userID)
+func (q *Queries) DeleteUnverifiedUserByID(ctx context.Context, id uuid.UUID) error {
+	_, err := q.db.Exec(ctx, deleteUnverifiedUserByID, id)
 	return err
 }
 
@@ -554,22 +555,6 @@ func (q *Queries) MarkRefreshTokenRotated(ctx context.Context, arg MarkRefreshTo
 	return err
 }
 
-const revokeAllUserRefreshTokens = `-- name: RevokeAllUserRefreshTokens :exec
-UPDATE refresh_tokens
-SET revoked_at = COALESCE(revoked_at, $2)
-WHERE user_id = $1
-`
-
-type RevokeAllUserRefreshTokensParams struct {
-	UserID    uuid.UUID
-	RevokedAt pgtype.Timestamptz
-}
-
-func (q *Queries) RevokeAllUserRefreshTokens(ctx context.Context, arg RevokeAllUserRefreshTokensParams) error {
-	_, err := q.db.Exec(ctx, revokeAllUserRefreshTokens, arg.UserID, arg.RevokedAt)
-	return err
-}
-
 const revokeRefreshTokenFamily = `-- name: RevokeRefreshTokenFamily :exec
 UPDATE refresh_tokens
 SET revoked_at = COALESCE(revoked_at, $2)
@@ -630,15 +615,4 @@ func (q *Queries) UpsertUserByEmail(ctx context.Context, arg UpsertUserByEmailPa
 		&i.UpdatedAt,
 	)
 	return i, err
-}
-
-const userExistsByEmail = `-- name: UserExistsByEmail :one
-SELECT EXISTS(SELECT 1 FROM users WHERE email = $1)
-`
-
-func (q *Queries) UserExistsByEmail(ctx context.Context, email string) (bool, error) {
-	row := q.db.QueryRow(ctx, userExistsByEmail, email)
-	var exists bool
-	err := row.Scan(&exists)
-	return exists, err
 }

@@ -293,9 +293,9 @@ func TestServiceOIDCLoginAccountLinkingAndSecurityGuards(t *testing.T) {
 	assert.Equal(t, identity.GoogleIssuerURL, prof.Identities[0].Issuer)
 	assert.Equal(t, "google-sub-12345", prof.Identities[0].ProviderSubject)
 
-	// 6. Pre-account hijacking defense: untrusted IdP signs in FIRST for victim@corp.com
-	//    (email_verified_at stays NULL); when real owner completes Passwordless later,
-	//    untrusted OIDC identity & attacker's refresh token are purged!
+	// 6. Pre-account hijacking defense (BOTH Passwordless AND Trusted Google OIDC):
+	//    6a. Untrusted IdP signs in FIRST for victim@corp.com -> Passwordless deletes unverified
+	//        account and assigns a brand-new user_id (isolating even unexpired attacker JWTs!).
 	untrustedStub.claims.Subject = "attacker-sub-prehijack"
 	untrustedStub.claims.Email = "victim@corp.com"
 	attStart, err := svc.StartOIDC(ctx, "custom", "")
@@ -310,13 +310,43 @@ func TestServiceOIDCLoginAccountLinkingAndSecurityGuards(t *testing.T) {
 	victimPair, err := svc.VerifyMagicLink(ctx, victimMagic)
 	require.NoError(t, err)
 	assert.NotNil(t, victimPair.User.EmailVerifiedAt)
+	assert.NotEqual(t, attCB.TokenPair.User.ID, victimPair.User.ID, "verified owner must get a brand-new isolated user_id")
 
 	victimProf, err := svc.GetProfile(ctx, victimPair.User.ID)
 	require.NoError(t, err)
-	assert.Empty(t, victimProf.Identities, "untrusted pre-hijack identity must be purged")
+	assert.Empty(t, victimProf.Identities, "untrusted pre-hijack identity must be removed")
 
 	_, err = svc.Refresh(ctx, attCB.TokenPair.RefreshToken)
-	require.ErrorIs(t, err, identity.ErrInvalidRefreshToken, "attacker refresh session must be revoked")
+	require.ErrorIs(t, err, identity.ErrInvalidRefreshToken, "attacker refresh session must be removed")
+
+	//    6b. Untrusted IdP signs in FIRST for victim2@gmail.com -> Trusted Google OIDC deletes
+	//        unverified account, assigns a brand-new user_id, keeps ONLY Google identity, and
+	//        invalidates attacker's refresh token.
+	untrustedStub.claims.Subject = "attacker-sub-prehijack-google"
+	untrustedStub.claims.Email = "victim2@gmail.com"
+	attStart2, err := svc.StartOIDC(ctx, "custom", "")
+	require.NoError(t, err)
+	attCB2, err := svc.CompleteOIDC(ctx, "custom", untrustedStub.lastState, "code-att2", "", attStart2.BrowserBindingCookie)
+	require.NoError(t, err)
+	require.NotNil(t, attCB2.TokenPair)
+
+	googleStub.claims.Subject = "google-sub-victim2"
+	googleStub.claims.Email = "victim2@gmail.com"
+	googleStub.claims.EmailVerified = true
+	vicStart2, err := svc.StartOIDC(ctx, "google", "")
+	require.NoError(t, err)
+	vicCB2, err := svc.CompleteOIDC(ctx, "google", googleStub.lastState, "code-vic2", "", vicStart2.BrowserBindingCookie)
+	require.NoError(t, err)
+	require.NotNil(t, vicCB2.TokenPair)
+	assert.NotEqual(t, attCB2.TokenPair.User.ID, vicCB2.TokenPair.User.ID, "trusted OIDC must issue a brand-new isolated user_id")
+
+	vicProf2, err := svc.GetProfile(ctx, vicCB2.TokenPair.User.ID)
+	require.NoError(t, err)
+	require.Len(t, vicProf2.Identities, 1)
+	assert.Equal(t, identity.GoogleIssuerURL, vicProf2.Identities[0].Issuer)
+
+	_, err = svc.Refresh(ctx, attCB2.TokenPair.RefreshToken)
+	require.ErrorIs(t, err, identity.ErrInvalidRefreshToken)
 
 	// 7. Unverified OIDC email is rejected.
 	googleStub.claims.EmailVerified = false

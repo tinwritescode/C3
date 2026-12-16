@@ -35,9 +35,9 @@ func NewPostgresRepository(pool *pgxpool.Pool) *PostgresRepository {
 
 // UpsertVerifiedEmailUser creates or updates a user verified by direct email ownership.
 // If an unverified pre-created account exists (e.g. from an untrusted OIDC IdP), it
-// purges untrusted OIDC identities and revokes all refresh tokens inside the same
-// email-serialized transaction to prevent pre-account hijacking.
-func (r *PostgresRepository) UpsertVerifiedEmailUser(ctx context.Context, u User, now time.Time) (User, error) {
+// deletes the unverified account (ON DELETE CASCADE removes all untrusted identities,
+// refresh tokens, and pending exchange codes) so the verified owner receives a brand-new user_id.
+func (r *PostgresRepository) UpsertVerifiedEmailUser(ctx context.Context, u User, _ time.Time) (User, error) {
 	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return User{}, fmt.Errorf("begin verified email upsert tx: %w", err)
@@ -49,19 +49,8 @@ func (r *PostgresRepository) UpsertVerifiedEmailUser(ctx context.Context, u User
 		return User{}, fmt.Errorf("lock user email: %w", err)
 	}
 
-	existing, err := qtx.GetUserByEmailForUpdate(ctx, u.Email)
-	if err == nil && !existing.EmailVerifiedAt.Valid {
-		if delErr := qtx.DeleteUserIdentitiesByUserID(ctx, existing.ID); delErr != nil {
-			return User{}, fmt.Errorf("purge untrusted identities: %w", delErr)
-		}
-		if revErr := qtx.RevokeAllUserRefreshTokens(ctx, identitysql.RevokeAllUserRefreshTokensParams{
-			UserID:    existing.ID,
-			RevokedAt: pgtype.Timestamptz{Time: now, Valid: true},
-		}); revErr != nil {
-			return User{}, fmt.Errorf("revoke unverified user sessions: %w", revErr)
-		}
-	} else if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return User{}, fmt.Errorf("lookup user by email: %w", err)
+	if err := deleteUnverifiedEmailOwnerTx(ctx, qtx, u.Email); err != nil {
+		return User{}, err
 	}
 
 	row, err := qtx.UpsertUserByEmail(ctx, identitysql.UpsertUserByEmailParams{
@@ -80,6 +69,26 @@ func (r *PostgresRepository) UpsertVerifiedEmailUser(ctx context.Context, u User
 		return User{}, fmt.Errorf("commit verified user tx: %w", err)
 	}
 	return toDomainUser(row), nil
+}
+
+// deleteUnverifiedEmailOwnerTx removes an unverified pre-created user row (if one exists
+// for email) while holding the email advisory lock. PostgreSQL ON DELETE CASCADE removes
+// all untrusted user_identities, refresh_tokens, and pending oidc_exchange_codes atomically,
+// ensuring the verified owner gets a brand-new user_id isolated from any previously issued JWTs.
+func deleteUnverifiedEmailOwnerTx(ctx context.Context, qtx *identitysql.Queries, email string) error {
+	existing, err := qtx.GetUserByEmailForUpdate(ctx, email)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		return fmt.Errorf("lookup user by email: %w", err)
+	}
+	if !existing.EmailVerifiedAt.Valid {
+		if err := qtx.DeleteUnverifiedUserByID(ctx, existing.ID); err != nil {
+			return fmt.Errorf("delete unverified pre-created user: %w", err)
+		}
+	}
+	return nil
 }
 
 // GetUserByID fetches a user by UUID.
@@ -140,6 +149,10 @@ func (r *PostgresRepository) ResolveOrCreateOIDCUser(ctx context.Context, candid
 	//    Passwordless login by the real owner can safely reclaim the email.
 	var userRow identitysql.User
 	if allowAutoLinkByEmail {
+		// Reclaim any pre-created unverified account from an untrusted IdP before upserting.
+		if err := deleteUnverifiedEmailOwnerTx(ctx, qtx, candidate.Email); err != nil {
+			return User{}, err
+		}
 		userRow, err = qtx.UpsertUserByEmail(ctx, identitysql.UpsertUserByEmailParams{
 			ID:              candidate.ID,
 			Email:           candidate.Email,

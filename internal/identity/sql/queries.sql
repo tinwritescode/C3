@@ -22,22 +22,15 @@ FROM users
 WHERE email = $1
 FOR UPDATE;
 
--- name: DeleteUserIdentitiesByUserID :exec
-DELETE FROM user_identities
-WHERE user_id = $1;
-
--- name: RevokeAllUserRefreshTokens :exec
-UPDATE refresh_tokens
-SET revoked_at = COALESCE(revoked_at, $2)
-WHERE user_id = $1;
+-- name: DeleteUnverifiedUserByID :exec
+DELETE FROM users
+WHERE id = $1
+  AND email_verified_at IS NULL;
 
 -- name: GetUserByID :one
 SELECT id, email, display_name, role, email_verified_at, created_at, updated_at
 FROM users
 WHERE id = $1;
-
--- name: UserExistsByEmail :one
-SELECT EXISTS(SELECT 1 FROM users WHERE email = $1);
 
 -- name: GetUserByIssuerSubject :one
 SELECT u.id, u.email, u.display_name, u.role, u.email_verified_at, u.created_at, u.updated_at

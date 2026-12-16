@@ -95,8 +95,9 @@ func TestPostgresIdentityIntegration(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, pwPair.User.ID, oidcPair.User.ID)
 
-	// 2b. Pre-account hijacking defense in real Postgres: untrusted OIDC creates unverified user first,
-	//     then verified Passwordless login purges untrusted OIDC identity & revokes attacker's refresh token.
+	// 2b. Pre-account hijacking defense in real Postgres (both Passwordless AND Trusted Google OIDC):
+	//     untrusted OIDC creates unverified user first; verified login deletes it via ON DELETE CASCADE
+	//     and assigns a brand-new user_id (cascading identities, refresh tokens, and pending exchange codes).
 	untrustedPG := &stubOIDCProvider{
 		info: identity.ProviderInfo{
 			Name:        "custom",
@@ -107,32 +108,50 @@ func TestPostgresIdentityIntegration(t *testing.T) {
 		claims: identity.OIDCClaims{
 			Issuer:        "https://untrusted.pg.example",
 			Subject:       "pg-att-" + uuid.NewString(),
-			Email:         "prehijack-" + uuid.NewString() + "@corp.example",
+			Email:         "prehijack-" + uuid.NewString() + "@gmail.com",
 			EmailVerified: true,
 		},
 	}
-	svcUntrusted, err := identity.NewService(repo, tm, mail, []identity.OIDCProvider{untrustedPG}, identity.ServiceConfig{
+	trustedPG := &stubOIDCProvider{
+		info: identity.ProviderInfo{
+			Name:        "google",
+			DisplayName: "Google",
+			Issuer:      identity.GoogleIssuerURL,
+		},
+		trustEmailLink: true,
+		claims: identity.OIDCClaims{
+			Issuer:        identity.GoogleIssuerURL,
+			Subject:       "pg-google-" + uuid.NewString(),
+			Email:         untrustedPG.claims.Email,
+			EmailVerified: true,
+			DisplayName:   "Real Owner",
+		},
+	}
+	svcMulti, err := identity.NewService(repo, tm, mail, []identity.OIDCProvider{untrustedPG, trustedPG}, identity.ServiceConfig{
 		FrontendBaseURL: "https://app.example.com",
 		OTPSecret:       "pg-identity-test-secret-32-bytes!",
 	}, zap.NewNop())
 	require.NoError(t, err)
 
-	attStart, err := svcUntrusted.StartOIDC(ctx, "custom", "")
+	attStart, err := svcMulti.StartOIDC(ctx, "custom", "")
 	require.NoError(t, err)
-	attCB, err := svcUntrusted.CompleteOIDC(ctx, "custom", untrustedPG.lastState, "code-att", "", attStart.BrowserBindingCookie)
+	attCB, err := svcMulti.CompleteOIDC(ctx, "custom", untrustedPG.lastState, "code-att", "", attStart.BrowserBindingCookie)
 	require.NoError(t, err)
 	assert.Nil(t, attCB.TokenPair.User.EmailVerifiedAt)
 
-	require.NoError(t, svcUntrusted.StartPasswordless(ctx, untrustedPG.claims.Email))
-	vicMagic := magicTokenRegex.FindStringSubmatch(mail.last().TextBody)[1]
-	vicPair, err := svcUntrusted.VerifyMagicLink(ctx, vicMagic)
+	// Reclaim via Trusted Google OIDC -> brand-new user_id, only Google identity survives, attacker token gone.
+	vicStart, err := svcMulti.StartOIDC(ctx, "google", "")
 	require.NoError(t, err)
-	assert.NotNil(t, vicPair.User.EmailVerifiedAt)
+	vicCB, err := svcMulti.CompleteOIDC(ctx, "google", trustedPG.lastState, "code-vic", "", vicStart.BrowserBindingCookie)
+	require.NoError(t, err)
+	assert.NotNil(t, vicCB.TokenPair.User.EmailVerifiedAt)
+	assert.NotEqual(t, attCB.TokenPair.User.ID, vicCB.TokenPair.User.ID)
 
-	vicProf, err := svcUntrusted.GetProfile(ctx, vicPair.User.ID)
+	vicProf, err := svcMulti.GetProfile(ctx, vicCB.TokenPair.User.ID)
 	require.NoError(t, err)
-	assert.Empty(t, vicProf.Identities)
-	_, err = svcUntrusted.Refresh(ctx, attCB.TokenPair.RefreshToken)
+	require.Len(t, vicProf.Identities, 1)
+	assert.Equal(t, identity.GoogleIssuerURL, vicProf.Identities[0].Issuer)
+	_, err = svcMulti.Refresh(ctx, attCB.TokenPair.RefreshToken)
 	require.ErrorIs(t, err, identity.ErrInvalidRefreshToken)
 
 	// Replaying state fails.

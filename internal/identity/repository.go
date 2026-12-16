@@ -76,31 +76,47 @@ func NewMemoryRepository() *MemoryRepository {
 	}
 }
 
-// UpsertVerifiedEmailUser creates or updates a user verified by direct email ownership,
-// purging any untrusted OIDC identities and active sessions if the account was previously unverified.
-func (r *MemoryRepository) UpsertVerifiedEmailUser(_ context.Context, u User, now time.Time) (User, error) {
+// UpsertVerifiedEmailUser creates or updates a user verified by direct email ownership.
+// If an unverified pre-created account exists (e.g. from an untrusted OIDC IdP), it
+// deletes the unverified account (cascading all identities, refresh tokens, and pending
+// exchange codes) so the verified owner receives a brand-new user_id.
+func (r *MemoryRepository) UpsertVerifiedEmailUser(_ context.Context, u User, _ time.Time) (User, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if existingID, ok := r.usersByMail[u.Email]; ok {
-		existing := r.users[existingID]
-		if existing.EmailVerifiedAt == nil {
-			// Defend against pre-account hijacking by untrusted OIDC providers.
-			for k, ident := range r.identities {
-				if ident.UserID == existingID {
-					delete(r.identities, k)
-				}
-			}
-			for h, tok := range r.refreshToks {
-				if tok.UserID == existingID && tok.RevokedAt == nil {
-					t := now
-					tok.RevokedAt = &t
-					r.refreshToks[h] = tok
-				}
-			}
+	r.deleteUnverifiedByEmailLocked(u.Email)
+	return r.upsertUserLocked(u), nil
+}
+
+func (r *MemoryRepository) deleteUnverifiedByEmailLocked(email string) {
+	existingID, ok := r.usersByMail[email]
+	if !ok {
+		return
+	}
+	existing := r.users[existingID]
+	if existing.EmailVerifiedAt != nil {
+		return
+	}
+	// Mirror PostgreSQL ON DELETE CASCADE: remove the unverified user and every
+	// credential/identity belonging to it so old JWTs, refresh tokens, and exchange
+	// codes can never access the verified owner's brand-new user_id.
+	delete(r.users, existingID)
+	delete(r.usersByMail, email)
+	for k, ident := range r.identities {
+		if ident.UserID == existingID {
+			delete(r.identities, k)
 		}
 	}
-	return r.upsertUserLocked(u), nil
+	for h, tok := range r.refreshToks {
+		if tok.UserID == existingID {
+			delete(r.refreshToks, h)
+		}
+	}
+	for h, code := range r.exchangeCodes {
+		if code.UserID == existingID {
+			delete(r.exchangeCodes, h)
+		}
+	}
 }
 
 func (r *MemoryRepository) upsertUserLocked(u User) User {
@@ -151,11 +167,14 @@ func (r *MemoryRepository) ResolveOrCreateOIDCUser(_ context.Context, candidate 
 		return u, nil
 	}
 
-	if _, emailExists := r.usersByMail[candidate.Email]; emailExists && !allowAutoLinkByEmail {
-		return User{}, ErrEmailLinkRequiresVerification
-	}
 	if !allowAutoLinkByEmail {
+		if _, emailExists := r.usersByMail[candidate.Email]; emailExists {
+			return User{}, ErrEmailLinkRequiresVerification
+		}
 		candidate.EmailVerifiedAt = nil
+	} else {
+		// Trusted authoritative OIDC provider reclaims any pre-created unverified account cleanly.
+		r.deleteUnverifiedByEmailLocked(candidate.Email)
 	}
 
 	user := r.upsertUserLocked(candidate)
