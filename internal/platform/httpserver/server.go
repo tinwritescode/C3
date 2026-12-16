@@ -94,6 +94,16 @@ func New(cfg config.Config, log *zap.Logger) *Server {
 		},
 	}))
 
+	secureCfg := echomw.SecureConfig{
+		ContentTypeNosniff: "nosniff",
+		ReferrerPolicy:     "strict-origin-when-cross-origin",
+	}
+	if cfg.IsProduction() {
+		secureCfg.HSTSMaxAge = 31536000
+		secureCfg.HSTSExcludeSubdomains = true
+	}
+	e.Use(echomw.SecureWithConfig(secureCfg))
+
 	if cfg.BodyLimit != "" {
 		e.Use(echomw.BodyLimit(cfg.BodyLimit))
 	}

@@ -2,10 +2,12 @@ import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
 import starlightThemeVintage from 'starlight-theme-vintage';
 
+const siteUrl = (process.env.PUBLIC_SITE_URL || 'https://c3.tinwritescode.xyz').replace(/\/+$/, '');
 const apiBaseUrl = (process.env.PUBLIC_API_URL || 'http://localhost:8080').replace(/\/+$/, '');
 const scalarDocsUrl = `${apiBaseUrl}/docs`;
 
 export default defineConfig({
+  site: siteUrl,
   prefetch: {
     prefetchAll: true,
     defaultStrategy: 'viewport',
