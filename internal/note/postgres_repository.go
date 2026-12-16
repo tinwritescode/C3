@@ -8,9 +8,11 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/tinwritescode/C3/internal/note/notesql"
+	"github.com/tinwritescode/C3/internal/platform/pagination"
 )
 
 // Compile-time check ensuring PostgresRepository satisfies the domain Repository seam.
@@ -38,9 +40,10 @@ func (r *PostgresRepository) Create(ctx context.Context, n Note) error {
 		ID:        n.ID,
 		Title:     n.Title,
 		Body:      n.Body,
-		Version:   n.Version,
 		CreatedAt: n.CreatedAt,
+		Version:   n.Version,
 		UpdatedAt: n.UpdatedAt,
+		OwnerID:   n.OwnerID,
 	})
 	if err != nil {
 		return fmt.Errorf("insert note: %w", err)
@@ -48,9 +51,12 @@ func (r *PostgresRepository) Create(ctx context.Context, n Note) error {
 	return nil
 }
 
-// GetByID fetches a single note by UUID, returning ErrNotFound when absent.
-func (r *PostgresRepository) GetByID(ctx context.Context, id uuid.UUID) (Note, error) {
-	row, err := r.queries.GetNoteByID(ctx, id)
+// GetByID fetches a single note owned by ownerID, returning ErrNotFound when absent.
+func (r *PostgresRepository) GetByID(ctx context.Context, ownerID string, id uuid.UUID) (Note, error) {
+	row, err := r.queries.GetNoteByID(ctx, notesql.GetNoteByIDParams{
+		ID:      id,
+		OwnerID: ownerID,
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return Note{}, ErrNotFound
@@ -60,11 +66,11 @@ func (r *PostgresRepository) GetByID(ctx context.Context, id uuid.UUID) (Note, e
 	return toDomainNote(row), nil
 }
 
-// List returns a keyset-paginated slice of notes ordered chronologically by (created_at, id).
+// List returns an owner-scoped, keyset-paginated slice ordered by (created_at, id).
 func (r *PostgresRepository) List(ctx context.Context, query ListQuery) ([]Note, error) {
 	fetchLimit := int32(query.FetchLimit)
 	if fetchLimit <= 0 {
-		fetchLimit = 21
+		fetchLimit = int32(pagination.DefaultLimit + 1)
 	}
 
 	var (
@@ -72,9 +78,13 @@ func (r *PostgresRepository) List(ctx context.Context, query ListQuery) ([]Note,
 		err  error
 	)
 	if query.After == nil {
-		rows, err = r.queries.ListNotesFirstPage(ctx, fetchLimit)
+		rows, err = r.queries.ListNotesFirstPage(ctx, notesql.ListNotesFirstPageParams{
+			OwnerID:   query.OwnerID,
+			PageLimit: fetchLimit,
+		})
 	} else {
 		rows, err = r.queries.ListNotesAfterCursor(ctx, notesql.ListNotesAfterCursorParams{
+			OwnerID:         query.OwnerID,
 			CursorCreatedAt: query.After.CreatedAt,
 			CursorID:        query.After.ID,
 			PageLimit:       fetchLimit,
@@ -91,19 +101,29 @@ func (r *PostgresRepository) List(ctx context.Context, query ListQuery) ([]Note,
 	return notes, nil
 }
 
-// Update performs an atomic optimistic-locked update (WHERE id=$1 AND version=$2).
-// If no row matched, it checks existence to distinguish ErrNotFound vs ErrConflict.
+// Update performs an atomic partial, optimistic-locked update scoped to owner_id.
+// If no row matched, it checks owner-scoped existence to distinguish ErrNotFound vs ErrConflict.
 func (r *PostgresRepository) Update(ctx context.Context, input UpdateInput, updatedAt time.Time) (Note, error) {
+	expected := input.ExpectedVersions
+	if expected == nil {
+		expected = []int32{}
+	}
+
 	row, err := r.queries.UpdateNoteOptimistic(ctx, notesql.UpdateNoteOptimisticParams{
-		Title:           input.Title,
-		Body:            input.Body,
-		UpdatedAt:       updatedAt,
-		ID:              input.ID,
-		ExpectedVersion: input.Version,
+		Title:            nullableText(input.Title),
+		Body:             nullableText(input.Body),
+		UpdatedAt:        updatedAt,
+		ID:               input.ID,
+		OwnerID:          input.OwnerID,
+		MatchAny:         input.MatchAnyVersion,
+		ExpectedVersions: expected,
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			exists, existsErr := r.queries.NoteExists(ctx, input.ID)
+			exists, existsErr := r.queries.NoteExistsForOwner(ctx, notesql.NoteExistsForOwnerParams{
+				ID:      input.ID,
+				OwnerID: input.OwnerID,
+			})
 			if existsErr != nil {
 				return Note{}, fmt.Errorf("check note existence %s: %w", input.ID, existsErr)
 			}
@@ -117,9 +137,12 @@ func (r *PostgresRepository) Update(ctx context.Context, input UpdateInput, upda
 	return toDomainNote(row), nil
 }
 
-// Delete removes a note by UUID, returning ErrNotFound if no row was affected.
-func (r *PostgresRepository) Delete(ctx context.Context, id uuid.UUID) error {
-	affected, err := r.queries.DeleteNote(ctx, id)
+// Delete removes a note owned by ownerID, returning ErrNotFound if no row was affected.
+func (r *PostgresRepository) Delete(ctx context.Context, ownerID string, id uuid.UUID) error {
+	affected, err := r.queries.DeleteNote(ctx, notesql.DeleteNoteParams{
+		ID:      id,
+		OwnerID: ownerID,
+	})
 	if err != nil {
 		return fmt.Errorf("delete note %s: %w", id, err)
 	}
@@ -129,9 +152,17 @@ func (r *PostgresRepository) Delete(ctx context.Context, id uuid.UUID) error {
 	return nil
 }
 
+func nullableText(v *string) pgtype.Text {
+	if v == nil {
+		return pgtype.Text{}
+	}
+	return pgtype.Text{String: *v, Valid: true}
+}
+
 func toDomainNote(row notesql.Note) Note {
 	return Note{
 		ID:        row.ID,
+		OwnerID:   row.OwnerID,
 		Title:     row.Title,
 		Body:      row.Body,
 		Version:   row.Version,

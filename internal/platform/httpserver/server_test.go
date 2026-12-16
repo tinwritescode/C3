@@ -19,6 +19,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/tinwritescode/C3/internal/config"
+	"github.com/tinwritescode/C3/internal/platform/auth"
 	"github.com/tinwritescode/C3/internal/platform/httpserver"
 )
 
@@ -72,6 +73,9 @@ func TestServerOpenAPIScalarDocsValidationAndRecover(t *testing.T) {
 
 	srv.Echo().GET("/panic", func(_ echo.Context) error {
 		panic("unexpected crash")
+	})
+	srv.Echo().GET("/echo-500", func(_ echo.Context) error {
+		return echo.NewHTTPError(http.StatusInternalServerError, "raw sql secret leak")
 	})
 
 	t.Run("serves modern Scalar UI at /docs instead of Swagger UI", func(t *testing.T) {
@@ -135,6 +139,16 @@ func TestServerOpenAPIScalarDocsValidationAndRecover(t *testing.T) {
 		require.Equal(t, http.StatusInternalServerError, rec.Code)
 	})
 
+	t.Run("masks 5xx echo.HTTPError messages from clients", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/echo-500", nil)
+		rec := httptest.NewRecorder()
+
+		srv.Handler().ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusInternalServerError, rec.Code)
+		assert.NotContains(t, rec.Body.String(), "raw sql secret leak")
+	})
+
 	t.Run("handles CORS preflight using Echo middleware", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodOptions, "/healthz", nil)
 		req.Header.Set("Origin", "https://app.example.com")
@@ -178,19 +192,15 @@ func TestServerGracefulShutdown(t *testing.T) {
 
 func TestServerRateLimitingAPIAndAuth(t *testing.T) {
 	cfg := testConfig()
-	cfg.RateLimitRPS = 1
-	cfg.RateLimitBurst = 2
+	cfg.RateLimitRPS = 10
+	cfg.RateLimitBurst = 20
 	cfg.AuthRateLimitRPS = 0.5
 	cfg.AuthRateLimitBurst = 1
 
+	tm, err := auth.NewTokenManager("test-rate-limit-secret-32-bytes!!", "c3-test", 15*time.Minute)
+	require.NoError(t, err)
+
 	srv := httpserver.New(cfg, zap.NewNop())
-	huma.Register(srv.API(), huma.Operation{
-		OperationID: "ping-api",
-		Method:      http.MethodGet,
-		Path:        "/api/v1/ping",
-	}, func(_ context.Context, _ *struct{}) (*struct{}, error) {
-		return nil, nil
-	})
 	huma.Register(srv.API(), huma.Operation{
 		OperationID: "mock-token",
 		Method:      http.MethodPost,
@@ -199,39 +209,72 @@ func TestServerRateLimitingAPIAndAuth(t *testing.T) {
 		return nil, nil
 	})
 
-	// 1. Auth token endpoint allows burst=1, 2nd immediate request -> 429 + Retry-After + Problem Details.
+	protected := auth.RequireBearerAuth(srv.API(), tm)
+	protected.UseMiddleware(httpserver.NewPrincipalRateLimiter(srv.API(), 1, 2))
+	huma.Register(protected, huma.Operation{
+		OperationID: "ping-api",
+		Method:      http.MethodGet,
+		Path:        "/api/v1/ping",
+	}, func(_ context.Context, _ *struct{}) (*struct{}, error) {
+		return nil, nil
+	})
+
+	// 1. Auth token endpoint keys strictly on IP: burst=1, 2nd request -> 429 even with forged random Bearer header.
 	req1 := httptest.NewRequest(http.MethodPost, "/api/v1/auth/token", nil)
 	req1.RemoteAddr = "203.0.113.10:1234"
+	req1.Header.Set(echo.HeaderAuthorization, "Bearer forged-random-1")
 	rec1 := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec1, req1)
 	require.Equal(t, http.StatusNoContent, rec1.Code)
 
 	req2 := httptest.NewRequest(http.MethodPost, "/api/v1/auth/token", nil)
 	req2.RemoteAddr = "203.0.113.10:1234"
+	req2.Header.Set(echo.HeaderAuthorization, "Bearer forged-random-2")
 	rec2 := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec2, req2)
 	require.Equal(t, http.StatusTooManyRequests, rec2.Code)
 	assert.NotEmpty(t, rec2.Header().Get("Retry-After"))
 	assert.Contains(t, rec2.Header().Get(echo.HeaderContentType), "application/problem+json")
 
-	// 2. General API allows burst=2 for a distinct IP, 3rd immediate request -> 429.
+	// 2. Post-auth principal rate limiter keys on verified JWT UserID (burst=2 per user).
+	aliceToken1, _, err := tm.Issue("alice", "member")
+	require.NoError(t, err)
+	aliceToken2, _, err := tm.Issue("alice", "member")
+	require.NoError(t, err)
+	bobToken, _, err := tm.Issue("bob", "member")
+	require.NoError(t, err)
+
 	for i := range 2 {
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/ping", nil)
 		req.RemoteAddr = "203.0.113.20:5678"
+		req.Header.Set(echo.HeaderAuthorization, "Bearer "+aliceToken1)
 		rec := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(rec, req)
 		require.Equal(t, http.StatusNoContent, rec.Code, "attempt %d should succeed", i+1)
+		assert.Equal(t, "2", rec.Header().Get("X-RateLimit-Limit"))
 	}
+
+	// Second JWT for the SAME verified user ("alice") shares alice's bucket -> 429.
 	overReq := httptest.NewRequest(http.MethodGet, "/api/v1/ping", nil)
 	overReq.RemoteAddr = "203.0.113.20:5678"
+	overReq.Header.Set(echo.HeaderAuthorization, "Bearer "+aliceToken2)
 	overRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(overRec, overReq)
 	require.Equal(t, http.StatusTooManyRequests, overRec.Code)
 	assert.NotEmpty(t, overRec.Header().Get("Retry-After"))
+	assert.Contains(t, overRec.Header().Get(echo.HeaderContentType), "application/problem+json")
+
+	// Distinct verified principal ("bob") on the SAME IP is NOT blocked by alice's bucket.
+	bobReq := httptest.NewRequest(http.MethodGet, "/api/v1/ping", nil)
+	bobReq.RemoteAddr = "203.0.113.20:5678"
+	bobReq.Header.Set(echo.HeaderAuthorization, "Bearer "+bobToken)
+	bobRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(bobRec, bobReq)
+	require.Equal(t, http.StatusNoContent, bobRec.Code)
 
 	// 3. /healthz is skipped by rate limiting so liveness probes never get throttled.
 	healthReq := httptest.NewRequest(http.MethodGet, "/healthz", nil)
-	healthReq.RemoteAddr = "203.0.113.20:5678"
+	healthReq.RemoteAddr = "203.0.113.10:1234"
 	healthRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(healthRec, healthReq)
 	require.Equal(t, http.StatusOK, healthRec.Code)

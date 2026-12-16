@@ -1,4 +1,4 @@
-.PHONY: up down db-tools docs docs-build sqlc-gen sqlc-check test vet fmt lint ci run tidy
+.PHONY: up down db-tools docs docs-build sqlc-gen sqlc-check test vet fmt fmt-check lint ci run tidy
 
 up:
 	docker compose up -d
@@ -31,10 +31,13 @@ vet:
 fmt:
 	gofmt -s -w .
 
+fmt-check:
+	@test -z "$$(gofmt -l .)" || (echo "Unformatted files:" && gofmt -l . && exit 1)
+
 lint:
 	golangci-lint run ./...
 
-ci: vet lint sqlc-check test docs-build
+ci: fmt-check vet lint sqlc-check test docs-build
 
 tidy:
 	go mod tidy

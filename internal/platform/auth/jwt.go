@@ -70,13 +70,6 @@ func NewTokenManager(secret, issuer string, ttl time.Duration) (*TokenManager, e
 	}, nil
 }
 
-// SigningKey returns a copy of the HMAC signing secret for echo-jwt/v4 configuration.
-func (m *TokenManager) SigningKey() []byte {
-	key := make([]byte, len(m.secret))
-	copy(key, m.secret)
-	return key
-}
-
 // Issue creates a signed HS256 JWT for the given subject and role.
 func (m *TokenManager) Issue(userID, role string) (string, int64, error) {
 	if userID == "" {
@@ -118,6 +111,7 @@ func (m *TokenManager) Parse(rawToken string) (*Claims, error) {
 		},
 		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
 		jwt.WithIssuer(m.issuer),
+		jwt.WithExpirationRequired(),
 		jwt.WithTimeFunc(m.now),
 	)
 	if err != nil {

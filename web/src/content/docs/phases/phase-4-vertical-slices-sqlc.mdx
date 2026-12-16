@@ -15,13 +15,13 @@ import { Steps, Aside, Badge } from '@astrojs/starlight/components';
 
 | File | Layer | Allowed Imports |
 |---|---|---|
-| `model.go` | Domain Entity & Errors | stdlib + `google/uuid` ONLY |
+| `model.go` | Domain Entity & Errors | stdlib + `google/uuid` + `platform/pagination` ONLY (zero HTTP/SQL/JWT) |
 | `repository.go` | Consumer-Owned Seam + In-Memory Fake | stdlib + `google/uuid` ONLY |
-| `service.go` | Domain Business Logic | stdlib + `google/uuid` + `zap` ONLY |
+| `service.go` | Domain Business Logic | stdlib + `google/uuid` + `platform/pagination` + `zap` ONLY (zero HTTP/SQL/JWT) |
 | `sql/queries.sql` | SQL Queries | Pure PostgreSQL SQL |
 | `notesql/*.go` | Generated `sqlc` Code (DO NOT EDIT) | `pgx/v5` + `google/uuid` |
-| `postgres_repository.go` | Persistence Adapter | `pgx/v5` + `notesql` |
-| `handler.go` | HTTP Transport Adapter | `huma/v2` + `httpserver` + `zap` |
+| `postgres_repository.go` | Persistence Adapter | `pgx/v5` + `notesql` + `google/uuid` + `platform/pagination` |
+| `handler.go` | HTTP Transport Adapter | `huma/v2` + `google/uuid` + `httpserver` + `platform/auth` + `platform/pagination` + `zap` |
 
 ---
 
@@ -56,17 +56,21 @@ import { Steps, Aside, Badge } from '@astrojs/starlight/components';
 
    ```sql title="internal/note/sql/queries.sql"
    -- name: CreateNote :exec
-   INSERT INTO notes (id, title, body, created_at)
-   VALUES ($1, $2, $3, $4);
+   INSERT INTO notes (id, title, body, created_at, version, updated_at, owner_id)
+   VALUES ($1, $2, $3, $4, $5, $6, $7);
 
    -- name: GetNoteByID :one
-   SELECT id, title, body, created_at FROM notes WHERE id = $1;
+   SELECT id, title, body, created_at, version, updated_at, owner_id
+   FROM notes
+   WHERE id = $1 AND owner_id = $2;
 
-   -- name: ListNotes :many
-   SELECT id, title, body, created_at FROM notes ORDER BY created_at ASC, id ASC;
-
-   -- name: DeleteNote :execrows
-   DELETE FROM notes WHERE id = $1;
+   -- name: ListNotesAfterCursor :many
+   SELECT id, title, body, created_at, version, updated_at, owner_id
+   FROM notes
+   WHERE owner_id = sqlc.arg(owner_id)
+     AND (created_at, id) > (sqlc.arg(cursor_created_at)::timestamptz, sqlc.arg(cursor_id)::uuid)
+   ORDER BY created_at ASC, id ASC
+   LIMIT sqlc.arg(page_limit);
    ```
 
    Run `make sqlc-gen` to generate `internal/note/notesql/`.
@@ -76,8 +80,11 @@ import { Steps, Aside, Badge } from '@astrojs/starlight/components';
    `PostgresRepository` implements `note.Repository`, maps `pgx.ErrNoRows` → `note.ErrNotFound`, and translates `notesql.Note` → domain `note.Note`:
 
    ```go title="internal/note/postgres_repository.go"
-   func (r *PostgresRepository) GetByID(ctx context.Context, id uuid.UUID) (Note, error) {
-       row, err := r.queries.GetNoteByID(ctx, id)
+   func (r *PostgresRepository) GetByID(ctx context.Context, ownerID string, id uuid.UUID) (Note, error) {
+       row, err := r.queries.GetNoteByID(ctx, notesql.GetNoteByIDParams{
+           ID:      id,
+           OwnerID: ownerID,
+       })
        if err != nil {
            if errors.Is(err, pgx.ErrNoRows) {
                return Note{}, ErrNotFound
@@ -105,6 +112,6 @@ import { Steps, Aside, Badge } from '@astrojs/starlight/components';
 
 ## Hands-On Exercise
 
-1. Add a `-- name: ListNotesPaginated :many` query with `LIMIT $1 OFFSET $2` to `internal/note/sql/queries.sql`.
+1. Add a `-- name: SearchNotesByTitle :many` query with `owner_id = sqlc.arg(owner_id) AND title ILIKE '%' || sqlc.arg(q) || '%'` plus keyset cursor pagination to `internal/note/sql/queries.sql`.
 2. Run `make sqlc-gen` and `make sqlc-check`.
-3. Wire `limit` and `offset` query tags into `internal/note/handler.go` and inspect the new parameters in Scalar `/docs`.
+3. Wire an optional `q` query tag into `listNotesInput` in `internal/note/handler.go` and test it live in Scalar `/docs`.

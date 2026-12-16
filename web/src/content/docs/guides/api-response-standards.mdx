@@ -20,9 +20,12 @@ Consistent response contracts make your API predictable for frontend engineers, 
     ```json title="GET /api/v1/notes/{id} -> 200 OK"
     {
       "id": "550e8400-e29b-41d4-a716-446655440000",
+      "owner_id": "demo",
       "title": "Master Go SoC",
       "body": "Use battle-tested libraries behind clean seams.",
-      "created_at": "2026-12-15T14:00:00Z"
+      "version": 1,
+      "created_at": "2026-12-15T14:00:00Z",
+      "updated_at": "2026-12-15T14:00:00Z"
     }
     ```
 
@@ -39,15 +42,21 @@ Consistent response contracts make your API predictable for frontend engineers, 
       "items": [
         {
           "id": "550e8400-e29b-41d4-a716-446655440000",
+          "owner_id": "demo",
           "title": "First Note",
           "body": "...",
-          "created_at": "2026-12-15T14:00:00Z"
+          "version": 1,
+          "created_at": "2026-12-15T14:00:00Z",
+          "updated_at": "2026-12-15T14:00:00Z"
         },
         {
           "id": "660e8400-e29b-41d4-a716-446655440001",
+          "owner_id": "demo",
           "title": "Second Note",
           "body": "...",
-          "created_at": "2026-12-15T14:00:01Z"
+          "version": 1,
+          "created_at": "2026-12-15T14:00:01Z",
+          "updated_at": "2026-12-15T14:00:01Z"
         }
       ],
       "next_cursor": "eyJjIjoiMjAyNi0xMi0xNVQxNDowMDowMVoiLCJpIjoiNjYwZTg0MDAtZTI5Yi00MWQ0LWE3MTYtNDQ2NjU1NDQwMDAxIn0",
@@ -130,26 +139,28 @@ Consistent response contracts make your API predictable for frontend engineers, 
 
 2. **Index-Backed Keyset SQL Query (`internal/note/sql/queries.sql`)**
 
-   PostgreSQL's row-value comparison `(created_at, id) > ($1, $2)` performs a single B-tree index range scan against `idx_notes_created_at ON notes (created_at, id)`:
+   PostgreSQL's row-value comparison `(created_at, id) > ($1, $2)` scoped by `owner_id` performs a single B-tree index range scan against `idx_notes_owner_created_at ON notes (owner_id, created_at, id)`:
 
    ```sql title="internal/note/sql/queries.sql"
    -- name: ListNotesFirstPage :many
-   SELECT id, title, body, created_at
+   SELECT id, title, body, created_at, version, updated_at, owner_id
    FROM notes
+   WHERE owner_id = sqlc.arg(owner_id)
    ORDER BY created_at ASC, id ASC
    LIMIT sqlc.arg(page_limit);
 
    -- name: ListNotesAfterCursor :many
-   SELECT id, title, body, created_at
+   SELECT id, title, body, created_at, version, updated_at, owner_id
    FROM notes
-   WHERE (created_at, id) > (sqlc.arg(cursor_created_at)::timestamptz, sqlc.arg(cursor_id)::uuid)
+   WHERE owner_id = sqlc.arg(owner_id)
+     AND (created_at, id) > (sqlc.arg(cursor_created_at)::timestamptz, sqlc.arg(cursor_id)::uuid)
    ORDER BY created_at ASC, id ASC
    LIMIT sqlc.arg(page_limit);
    ```
 
-3. **Zero-Boilerplate OpenAPI 3.1 Parameters (`internal/note/handler.go`)**
+3. **Zero-Boilerplate OpenAPI 3.1 Parameters & RFC 8288 `Link` (`internal/note/handler.go`)**
 
-   Huma v2 exposes `limit` (clamped `1..100`, default `20`) and `cursor` automatically in **Scalar `/docs`**:
+   Huma v2 exposes `limit` (clamped `1..100`, default `20`), `cursor`, and the RFC 8288 `Link` response header automatically in **Scalar `/docs`**:
 
    ```go title="internal/note/handler.go"
    type listNotesInput struct {
@@ -158,6 +169,7 @@ Consistent response contracts make your API predictable for frontend engineers, 
    }
 
    type listNotesOutput struct {
+       Link string `header:"Link" doc:"RFC 8288 Web Linking header with rel=\"next\" when more pages exist"`
        Body pagination.CursorPage[Note]
    }
    ```

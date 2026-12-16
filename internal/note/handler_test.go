@@ -21,7 +21,7 @@ import (
 	"github.com/tinwritescode/C3/internal/platform/pagination"
 )
 
-func newTestServer(t *testing.T) (*httpserver.Server, string) {
+func newTestServer(t *testing.T) (*httpserver.Server, string, string) {
 	t.Helper()
 
 	cfg := config.Config{
@@ -44,14 +44,16 @@ func newTestServer(t *testing.T) (*httpserver.Server, string) {
 	handler := note.NewHandler(svc, zap.NewNop())
 	handler.RegisterRoutes(protectedAPI)
 
-	token, _, err := tm.Issue("demo", "member")
+	aliceToken, _, err := tm.Issue("alice", "member")
+	require.NoError(t, err)
+	bobToken, _, err := tm.Issue("bob", "member")
 	require.NoError(t, err)
 
-	return srv, "Bearer " + token
+	return srv, "Bearer " + aliceToken, "Bearer " + bobToken
 }
 
 func TestNotesHTTPCRUDAndOpenAPISpec(t *testing.T) {
-	srv, authHeader := newTestServer(t)
+	srv, aliceAuth, bobAuth := newTestServer(t)
 
 	// 0. OpenAPI 3.1 spec documents note endpoints with bearerAuth security automatically.
 	specReq := httptest.NewRequest(http.MethodGet, "/openapi.json", nil)
@@ -73,19 +75,19 @@ func TestNotesHTTPCRUDAndOpenAPISpec(t *testing.T) {
 	srv.Handler().ServeHTTP(unauthRec, unauthReq)
 	require.Equal(t, http.StatusUnauthorized, unauthRec.Code)
 
-	// 2. Validation error on missing title -> 422 Problem Details via Huma schema
+	// 2. Validation error on missing title -> 422 Problem Details via Huma schema.
 	badReq := httptest.NewRequest(http.MethodPost, "/api/v1/notes", bytes.NewBufferString(`{"title":""}`))
 	badReq.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
-	badReq.Header.Set(echo.HeaderAuthorization, authHeader)
+	badReq.Header.Set(echo.HeaderAuthorization, aliceAuth)
 	badRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(badRec, badReq)
 	require.Equal(t, http.StatusUnprocessableEntity, badRec.Code)
 
-	// 3. Create note with Idempotency-Key -> 201, replay returns identical ID
+	// 3. Create note with Idempotency-Key -> 201 + ETag; replay preserves ID AND ETag.
 	createReq := httptest.NewRequest(http.MethodPost, "/api/v1/notes",
-		bytes.NewBufferString(`{"title":"Architecture","body":"Echo + Huma + Scalar + JWT + sqlc"}`))
+		bytes.NewBufferString(`{"title":"Architecture","body":"Original body"}`))
 	createReq.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
-	createReq.Header.Set(echo.HeaderAuthorization, authHeader)
+	createReq.Header.Set(echo.HeaderAuthorization, aliceAuth)
 	createReq.Header.Set(idempotency.HeaderName, "note-create-key-1")
 	createRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(createRec, createReq)
@@ -93,30 +95,41 @@ func TestNotesHTTPCRUDAndOpenAPISpec(t *testing.T) {
 
 	var created note.Note
 	require.NoError(t, json.Unmarshal(createRec.Body.Bytes(), &created))
+	assert.Equal(t, "alice", created.OwnerID)
 	assert.Equal(t, "Architecture", created.Title)
 	assert.Equal(t, int32(1), created.Version)
 	assert.Equal(t, `"1"`, createRec.Header().Get("ETag"))
+	assert.Equal(t, "/api/v1/notes/"+created.ID.String(), createRec.Header().Get("Location"))
 
-	// Replay with RFC 9651 quoted Structured Field string (`"note-create-key-1"`)
+	// Replay with RFC 9651 quoted Structured Field string preserves exact ETag and Location.
 	replayReq := httptest.NewRequest(http.MethodPost, "/api/v1/notes",
-		bytes.NewBufferString(`{"title":"Architecture","body":"Echo + Huma + Scalar + JWT + sqlc"}`))
+		bytes.NewBufferString(`{"title":"Architecture","body":"Original body"}`))
 	replayReq.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
-	replayReq.Header.Set(echo.HeaderAuthorization, authHeader)
+	replayReq.Header.Set(echo.HeaderAuthorization, aliceAuth)
 	replayReq.Header.Set(idempotency.HeaderName, `"note-create-key-1"`)
 	replayRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(replayRec, replayReq)
 	require.Equal(t, http.StatusCreated, replayRec.Code)
 	assert.Equal(t, "true", replayRec.Header().Get(idempotency.ReplayedHeader))
+	assert.Equal(t, `"1"`, replayRec.Header().Get("ETag"))
+	assert.Equal(t, "/api/v1/notes/"+created.ID.String(), replayRec.Header().Get("Location"))
 
 	var replayed note.Note
 	require.NoError(t, json.Unmarshal(replayRec.Body.Bytes(), &replayed))
 	assert.Equal(t, created.ID, replayed.ID)
 
-	// 3b. PATCH using RFC 9110 If-Match: "1" -> 200 OK with new ETag "2"
+	// 3b. BOLA/IDOR check: bob cannot access or delete alice's note -> 404.
+	bobGetReq := httptest.NewRequest(http.MethodGet, "/api/v1/notes/"+created.ID.String(), nil)
+	bobGetReq.Header.Set(echo.HeaderAuthorization, bobAuth)
+	bobGetRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(bobGetRec, bobGetReq)
+	require.Equal(t, http.StatusNotFound, bobGetRec.Code)
+
+	// 3c. Partial PATCH with RFC 9110 If-Match: "1" (omitting body preserves "Original body").
 	patchReq := httptest.NewRequest(http.MethodPatch, "/api/v1/notes/"+created.ID.String(),
-		bytes.NewBufferString(`{"title":"Architecture v2","body":"Updated via If-Match"}`))
+		bytes.NewBufferString(`{"title":"Architecture v2"}`))
 	patchReq.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
-	patchReq.Header.Set(echo.HeaderAuthorization, authHeader)
+	patchReq.Header.Set(echo.HeaderAuthorization, aliceAuth)
 	patchReq.Header.Set("If-Match", `"1"`)
 	patchRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(patchRec, patchReq)
@@ -127,76 +140,102 @@ func TestNotesHTTPCRUDAndOpenAPISpec(t *testing.T) {
 	require.NoError(t, json.Unmarshal(patchRec.Body.Bytes(), &updated))
 	assert.Equal(t, int32(2), updated.Version)
 	assert.Equal(t, "Architecture v2", updated.Title)
+	assert.Equal(t, "Original body", updated.Body)
 
-	// 3c. Stale If-Match: "1" -> RFC 9110 412 Precondition Failed
-	staleIfMatchReq := httptest.NewRequest(http.MethodPatch, "/api/v1/notes/"+created.ID.String(),
-		bytes.NewBufferString(`{"title":"Stale If-Match"}`))
-	staleIfMatchReq.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
-	staleIfMatchReq.Header.Set(echo.HeaderAuthorization, authHeader)
-	staleIfMatchReq.Header.Set("If-Match", `"1"`)
-	staleIfMatchRec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(staleIfMatchRec, staleIfMatchReq)
-	require.Equal(t, http.StatusPreconditionFailed, staleIfMatchRec.Code)
+	// 3d. RFC 9110 comma-separated If-Match list ("1", "2") matches version 2 -> version 3.
+	listMatchReq := httptest.NewRequest(http.MethodPatch, "/api/v1/notes/"+created.ID.String(),
+		bytes.NewBufferString(`{"body":"Updated body only"}`))
+	listMatchReq.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	listMatchReq.Header.Set(echo.HeaderAuthorization, aliceAuth)
+	listMatchReq.Header.Set("If-Match", `"1", "2"`)
+	listMatchRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(listMatchRec, listMatchReq)
+	require.Equal(t, http.StatusOK, listMatchRec.Code)
+	assert.Equal(t, `"3"`, listMatchRec.Header().Get("ETag"))
 
-	// 3d. Missing both If-Match and version -> RFC 6585 428 Precondition Required
+	// 3e. RFC 9110 wildcard If-Match: * matches any existing version -> version 4.
+	wildcardReq := httptest.NewRequest(http.MethodPatch, "/api/v1/notes/"+created.ID.String(),
+		bytes.NewBufferString(`{"title":"Wildcard Update"}`))
+	wildcardReq.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	wildcardReq.Header.Set(echo.HeaderAuthorization, aliceAuth)
+	wildcardReq.Header.Set("If-Match", `*`)
+	wildcardRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(wildcardRec, wildcardReq)
+	require.Equal(t, http.StatusOK, wildcardRec.Code)
+	assert.Equal(t, `"4"`, wildcardRec.Header().Get("ETag"))
+
+	// 3f. Stale If-Match: "1" and weak W/"4" -> RFC 9110 412 Precondition Failed.
+	for _, hdr := range []string{`"1"`, `W/"4"`} {
+		req := httptest.NewRequest(http.MethodPatch, "/api/v1/notes/"+created.ID.String(),
+			bytes.NewBufferString(`{"title":"Stale If-Match"}`))
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		req.Header.Set(echo.HeaderAuthorization, aliceAuth)
+		req.Header.Set("If-Match", hdr)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		require.Equal(t, http.StatusPreconditionFailed, rec.Code, "header %s should return 412", hdr)
+	}
+
+	// 3g. Missing both If-Match and version -> RFC 6585 428 Precondition Required.
 	noPrecondReq := httptest.NewRequest(http.MethodPatch, "/api/v1/notes/"+created.ID.String(),
 		bytes.NewBufferString(`{"title":"No Precondition"}`))
 	noPrecondReq.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
-	noPrecondReq.Header.Set(echo.HeaderAuthorization, authHeader)
+	noPrecondReq.Header.Set(echo.HeaderAuthorization, aliceAuth)
 	noPrecondRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(noPrecondRec, noPrecondReq)
 	require.Equal(t, http.StatusPreconditionRequired, noPrecondRec.Code)
 
-	// 3e. Stale body version fallback -> 409 Conflict
+	// 3h. Stale body version fallback -> 409 Conflict.
 	staleReq := httptest.NewRequest(http.MethodPatch, "/api/v1/notes/"+created.ID.String(),
 		bytes.NewBufferString(`{"title":"Stale overwrite","version":1}`))
 	staleReq.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
-	staleReq.Header.Set(echo.HeaderAuthorization, authHeader)
+	staleReq.Header.Set(echo.HeaderAuthorization, aliceAuth)
 	staleRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(staleRec, staleReq)
 	require.Equal(t, http.StatusConflict, staleRec.Code)
 
 	// 4. Get note -> 200
 	getReq := httptest.NewRequest(http.MethodGet, "/api/v1/notes/"+created.ID.String(), nil)
-	getReq.Header.Set(echo.HeaderAuthorization, authHeader)
+	getReq.Header.Set(echo.HeaderAuthorization, aliceAuth)
 	getRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(getRec, getReq)
 	require.Equal(t, http.StatusOK, getRec.Code)
+	assert.Equal(t, `"4"`, getRec.Header().Get("ETag"))
 
-	// 5. Invalid UUID path param -> 422 (validated by Huma format:"uuid" schema)
+	// 5. Invalid UUID path param -> 422 (validated by Huma uuid.UUID path type).
 	invalidIDReq := httptest.NewRequest(http.MethodGet, "/api/v1/notes/not-a-uuid", nil)
-	invalidIDReq.Header.Set(echo.HeaderAuthorization, authHeader)
+	invalidIDReq.Header.Set(echo.HeaderAuthorization, aliceAuth)
 	invalidIDRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(invalidIDRec, invalidIDReq)
 	require.Equal(t, http.StatusUnprocessableEntity, invalidIDRec.Code)
 
 	// 6. Delete note -> 204
 	delReq := httptest.NewRequest(http.MethodDelete, "/api/v1/notes/"+created.ID.String(), nil)
-	delReq.Header.Set(echo.HeaderAuthorization, authHeader)
+	delReq.Header.Set(echo.HeaderAuthorization, aliceAuth)
 	delRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(delRec, delReq)
 	require.Equal(t, http.StatusNoContent, delRec.Code)
 
 	// 7. Get deleted note -> 404
 	missingReq := httptest.NewRequest(http.MethodGet, "/api/v1/notes/"+created.ID.String(), nil)
-	missingReq.Header.Set(echo.HeaderAuthorization, authHeader)
+	missingReq.Header.Set(echo.HeaderAuthorization, aliceAuth)
 	missingRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(missingRec, missingReq)
 	require.Equal(t, http.StatusNotFound, missingRec.Code)
 
-	// 8. Cursor pagination: create 3 notes, fetch page 1 (limit=2) then page 2 via next_cursor.
+	// 8. Cursor pagination: create 3 notes for alice, fetch page 1 (limit=2) then page 2 via next_cursor.
 	for _, title := range []string{"First", "Second", "Third"} {
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/notes",
 			bytes.NewBufferString(`{"title":"`+title+`"}`))
 		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
-		req.Header.Set(echo.HeaderAuthorization, authHeader)
+		req.Header.Set(echo.HeaderAuthorization, aliceAuth)
 		rec := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(rec, req)
 		require.Equal(t, http.StatusCreated, rec.Code)
 	}
 
 	page1Req := httptest.NewRequest(http.MethodGet, "/api/v1/notes?limit=2", nil)
-	page1Req.Header.Set(echo.HeaderAuthorization, authHeader)
+	page1Req.Header.Set(echo.HeaderAuthorization, aliceAuth)
 	page1Rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(page1Rec, page1Req)
 	require.Equal(t, http.StatusOK, page1Rec.Code)
@@ -210,7 +249,7 @@ func TestNotesHTTPCRUDAndOpenAPISpec(t *testing.T) {
 	assert.Contains(t, page1Rec.Header().Get("Link"), `rel="next"`)
 
 	page2Req := httptest.NewRequest(http.MethodGet, "/api/v1/notes?limit=2&cursor="+page1.NextCursor, nil)
-	page2Req.Header.Set(echo.HeaderAuthorization, authHeader)
+	page2Req.Header.Set(echo.HeaderAuthorization, aliceAuth)
 	page2Rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(page2Rec, page2Req)
 	require.Equal(t, http.StatusOK, page2Rec.Code)
@@ -224,7 +263,7 @@ func TestNotesHTTPCRUDAndOpenAPISpec(t *testing.T) {
 
 	// 9. Invalid cursor -> 400 Problem Details
 	badCurReq := httptest.NewRequest(http.MethodGet, "/api/v1/notes?cursor=not-valid-base64!!!", nil)
-	badCurReq.Header.Set(echo.HeaderAuthorization, authHeader)
+	badCurReq.Header.Set(echo.HeaderAuthorization, aliceAuth)
 	badCurRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(badCurRec, badCurReq)
 	require.Equal(t, http.StatusBadRequest, badCurRec.Code)

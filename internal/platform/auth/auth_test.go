@@ -62,9 +62,22 @@ func TestTokenManagerIssueAndParse(t *testing.T) {
 			ExpiresAt: jwt.NewNumericDate(time.Now().Add(-time.Minute)),
 		},
 	})
-	expiredRaw, err := expiredToken.SignedString(tm.SigningKey())
+	expiredRaw, err := expiredToken.SignedString([]byte("test-secret-32-bytes-minimum-key"))
 	require.NoError(t, err)
 	_, err = tm.Parse(expiredRaw)
+	require.Error(t, err)
+
+	// Reject token missing the exp claim (jwt.WithExpirationRequired).
+	noExpToken := jwt.NewWithClaims(jwt.SigningMethodHS256, auth.Claims{
+		Role: "member",
+		RegisteredClaims: jwt.RegisteredClaims{
+			Issuer:  "c3-test",
+			Subject: "alice",
+		},
+	})
+	noExpRaw, err := noExpToken.SignedString([]byte("test-secret-32-bytes-minimum-key"))
+	require.NoError(t, err)
+	_, err = tm.Parse(noExpRaw)
 	require.Error(t, err)
 }
 
@@ -74,7 +87,10 @@ func TestBearerAuthHTTPFlowAndOpenAPIScheme(t *testing.T) {
 	tm, err := auth.NewTokenManager(cfg.JWTSecret, cfg.JWTIssuer, cfg.JWTTTL)
 	require.NoError(t, err)
 
-	auth.RegisterRoutes(srv.API(), tm, cfg)
+	auth.RegisterRoutes(srv.API(), tm, auth.DemoCredentials{
+		Username: cfg.AuthDemoUsername,
+		Password: cfg.AuthDemoPassword,
+	}, zap.NewNop())
 
 	// 1. OpenAPI 3.1 exposes bearerAuth security scheme and attaches it to /api/v1/auth/me.
 	specReq := httptest.NewRequest(http.MethodGet, "/openapi.json", nil)

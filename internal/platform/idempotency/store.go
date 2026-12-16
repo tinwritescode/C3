@@ -1,9 +1,11 @@
-// Package idempotency implements Stripe-style Idempotency-Key deduplication for
-// POST mutations backed by either PostgreSQL (sqlc) or an in-memory store for tests.
+// Package idempotency implements IETF draft-ietf-httpapi-idempotency-key-header
+// (and RFC 9651 quoted string) deduplication for POST mutations backed by either
+// PostgreSQL (sqlc) or an in-memory store for tests.
 package idempotency
 
 import (
 	"context"
+	"maps"
 	"sync"
 	"time"
 )
@@ -15,7 +17,7 @@ const (
 	ReplayedHeader = "Idempotency-Replayed"
 	// DefaultTTL controls how long completed idempotency records are retained.
 	DefaultTTL = 24 * time.Hour
-	// MaxKeyLength bounds client key length to protect storage & indexes.
+	// MaxKeyLength bounds normalized client key length to protect storage & indexes.
 	MaxKeyLength = 128
 )
 
@@ -31,16 +33,17 @@ const (
 
 // Record stores an idempotent request lock and its cached HTTP response.
 type Record struct {
-	PrincipalID  string
-	Key          string
-	Method       string
-	Path         string
-	RequestHash  string
-	Status       Status
-	ResponseCode int
-	ResponseBody []byte
-	ContentType  string
-	ExpiresAt    time.Time
+	PrincipalID     string
+	Key             string
+	Method          string
+	Path            string
+	RequestHash     string
+	Status          Status
+	ResponseCode    int
+	ResponseBody    []byte
+	ContentType     string
+	ResponseHeaders map[string]string
+	ExpiresAt       time.Time
 }
 
 // ClaimResult reports whether the caller acquired execution ownership or found an existing record.
@@ -49,10 +52,19 @@ type ClaimResult struct {
 	Existing *Record
 }
 
+// StoredResponse bundles the HTTP status, body, content type, and replayable headers
+// persisted upon completion of an idempotent request.
+type StoredResponse struct {
+	StatusCode  int
+	Body        []byte
+	ContentType string
+	Headers     map[string]string
+}
+
 // Store defines the persistence seam for idempotency keys.
 type Store interface {
 	Claim(ctx context.Context, rec Record) (ClaimResult, error)
-	Complete(ctx context.Context, principalID, key string, statusCode int, body []byte, contentType string) error
+	Complete(ctx context.Context, principalID, key string, resp StoredResponse) error
 	Release(ctx context.Context, principalID, key string) error
 }
 
@@ -88,6 +100,9 @@ func (s *MemoryStore) Claim(ctx context.Context, rec Record) (ClaimResult, error
 	if existing, ok := s.items[ck]; ok && existing.ExpiresAt.After(s.now()) {
 		cp := existing
 		cp.ResponseBody = append([]byte(nil), existing.ResponseBody...)
+		if existing.ResponseHeaders != nil {
+			cp.ResponseHeaders = maps.Clone(existing.ResponseHeaders)
+		}
 		return ClaimResult{Acquired: false, Existing: &cp}, nil
 	}
 
@@ -96,8 +111,8 @@ func (s *MemoryStore) Claim(ctx context.Context, rec Record) (ClaimResult, error
 	return ClaimResult{Acquired: true}, nil
 }
 
-// Complete persists the final HTTP response for subsequent replays.
-func (s *MemoryStore) Complete(ctx context.Context, principalID, key string, statusCode int, body []byte, contentType string) error {
+// Complete persists the final HTTP response and headers for subsequent replays.
+func (s *MemoryStore) Complete(ctx context.Context, principalID, key string, resp StoredResponse) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -111,9 +126,12 @@ func (s *MemoryStore) Complete(ctx context.Context, principalID, key string, sta
 		return nil
 	}
 	rec.Status = StatusCompleted
-	rec.ResponseCode = statusCode
-	rec.ResponseBody = append([]byte(nil), body...)
-	rec.ContentType = contentType
+	rec.ResponseCode = resp.StatusCode
+	rec.ResponseBody = append([]byte(nil), resp.Body...)
+	rec.ContentType = resp.ContentType
+	if resp.Headers != nil {
+		rec.ResponseHeaders = maps.Clone(resp.Headers)
+	}
 	s.items[ck] = rec
 	return nil
 }

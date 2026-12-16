@@ -16,8 +16,8 @@ import (
 	"github.com/tinwritescode/C3/migrations"
 )
 
-// TestPostgresRepositoryIntegration runs end-to-end auto-migrations and CRUD
-// against a real PostgreSQL instance when TEST_DATABASE_URL is provided.
+// TestPostgresRepositoryIntegration runs end-to-end auto-migrations, owner isolation,
+// partial PATCH optimistic locking, and keyset cursor pagination against real PostgreSQL.
 func TestPostgresRepositoryIntegration(t *testing.T) {
 	dbURL := os.Getenv("TEST_DATABASE_URL")
 	if dbURL == "" {
@@ -28,7 +28,7 @@ func TestPostgresRepositoryIntegration(t *testing.T) {
 	cfg := config.Config{
 		DatabaseURL:       dbURL,
 		DBMaxConns:        5,
-		DBMinConns:        1,
+		DBMinConns:        0,
 		DBMaxConnLifetime: 5 * time.Minute,
 		DBMaxConnIdleTime: 1 * time.Minute,
 		DBConnectTimeout:  5 * time.Second,
@@ -46,53 +46,64 @@ func TestPostgresRepositoryIntegration(t *testing.T) {
 	svc := note.NewService(repo, zap.NewNop())
 
 	created, err := svc.Create(ctx, note.CreateInput{
-		Title: "PostgreSQL Integration",
-		Body:  "Verified with pgx/v5 + goose/v3 auto-migration",
+		OwnerID: "alice",
+		Title:   "PostgreSQL Integration",
+		Body:    "Preserved across partial PATCH",
 	})
 	require.NoError(t, err)
 
-	got, err := svc.Get(ctx, created.ID)
+	got, err := svc.Get(ctx, "alice", created.ID)
 	require.NoError(t, err)
 	assert.Equal(t, created.ID, got.ID)
-	assert.Equal(t, "PostgreSQL Integration", got.Title)
+	assert.Equal(t, "alice", got.OwnerID)
 	assert.Equal(t, int32(1), got.Version)
 
+	// BOLA/IDOR isolation at SQL layer: bob cannot read alice's row.
+	_, err = svc.Get(ctx, "bob", created.ID)
+	require.ErrorIs(t, err, note.ErrNotFound)
+
+	// Partial PATCH (title only) preserves existing body and increments version.
+	updatedTitle := "PostgreSQL Updated"
 	updated, err := svc.Update(ctx, note.UpdateInput{
-		ID:      created.ID,
-		Title:   "PostgreSQL Updated",
-		Body:    "Optimistic lock succeeded",
-		Version: 1,
+		ID:               created.ID,
+		OwnerID:          "alice",
+		Title:            &updatedTitle,
+		ExpectedVersions: []int32{1},
 	})
 	require.NoError(t, err)
 	assert.Equal(t, int32(2), updated.Version)
+	assert.Equal(t, "Preserved across partial PATCH", updated.Body)
 
+	staleTitle := "Stale Update"
 	_, err = svc.Update(ctx, note.UpdateInput{
-		ID:      created.ID,
-		Title:   "Stale Update",
-		Version: 1,
+		ID:               created.ID,
+		OwnerID:          "alice",
+		Title:            &staleTitle,
+		ExpectedVersions: []int32{1},
 	})
 	require.ErrorIs(t, err, note.ErrConflict)
 
 	created2, err := svc.Create(ctx, note.CreateInput{
-		Title: "PostgreSQL Cursor Page 2",
-		Body:  "Keyset pagination verified with sqlc",
+		OwnerID: "alice",
+		Title:   "PostgreSQL Cursor Page 2",
+		Body:    "Keyset pagination verified with sqlc",
 	})
 	require.NoError(t, err)
 
-	page1, err := svc.List(ctx, 1, "")
+	page1, err := svc.List(ctx, "alice", 1, "")
 	require.NoError(t, err)
 	require.Len(t, page1.Items, 1)
 	assert.True(t, page1.HasMore)
 	require.NotEmpty(t, page1.NextCursor)
 
-	page2, err := svc.List(ctx, 1, page1.NextCursor)
+	page2, err := svc.List(ctx, "alice", 1, page1.NextCursor)
 	require.NoError(t, err)
 	require.Len(t, page2.Items, 1)
 	assert.NotEqual(t, page1.Items[0].ID, page2.Items[0].ID)
 
-	require.NoError(t, svc.Delete(ctx, created.ID))
-	require.NoError(t, svc.Delete(ctx, created2.ID))
+	require.NoError(t, svc.Delete(ctx, "alice", created.ID))
+	require.NoError(t, svc.Delete(ctx, "alice", created2.ID))
 
-	_, err = svc.Get(ctx, created.ID)
+	_, err = svc.Get(ctx, "alice", created.ID)
 	require.ErrorIs(t, err, note.ErrNotFound)
 }

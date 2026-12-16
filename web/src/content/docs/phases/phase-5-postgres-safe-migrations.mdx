@@ -30,9 +30,7 @@ import { Steps, Aside, Badge } from '@astrojs/starlight/components';
    `migrations/embed.go` embeds `migrations/*.sql` into the Go binary via `//go:embed *.sql`. On startup, `cmd/api/main.go` invokes `database.Migrate(...)` powered by `pressly/goose/v3` + `lock.NewPostgresSessionLocker()`:
 
    ```go title="internal/platform/database/postgres.go"
-   sessionLocker, err := lock.NewPostgresSessionLocker(
-       lock.WithLockTimeout(5*time.Second, 30*time.Second),
-   )
+   sessionLocker, err := lock.NewPostgresSessionLocker()
    provider, err := goose.NewProvider(
        goose.DialectPostgres,
        sqlDB,
@@ -69,6 +67,6 @@ import { Steps, Aside, Badge } from '@astrojs/starlight/components';
 
 ## Hands-On Exercise
 
-1. Create a temporary migration `migrations/00002_bad_drop.sql` containing `DROP TABLE notes;` under `-- +goose Up`.
+1. Create a temporary migration `migrations/00004_bad_drop.sql` containing `DROP TABLE notes;` under `-- +goose Up`.
 2. Run `go test -v ./internal/platform/database` and observe the Safe-Drop guard rejecting it with exact instructions.
 3. Delete the temporary file and verify tests pass again.

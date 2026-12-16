@@ -31,7 +31,7 @@ import { Steps, Aside, Badge } from '@astrojs/starlight/components';
    - `gofmt -l .` (enforces canonical formatting)
    - `go vet ./...`
    - `golangci-lint` v2 using `.golangci.yml` (`errcheck`, `bodyclose`, `contextcheck`, `errorlint`, `gocritic`, `revive`, `staticcheck`)
-   - `sqlc vet && sqlc diff` (guarantees generated `notesql/` matches `migrations/` and `queries.sql`)
+   - `sqlc vet && sqlc diff` (guarantees generated `notesql/` and `idemsql/` match `migrations/` and `queries.sql`)
    - `docker compose config -q`
 
 2. **`test` Job (with PostgreSQL 16 Service Container)**
@@ -63,6 +63,6 @@ import { Steps, Aside, Badge } from '@astrojs/starlight/components';
 
 ## Next Production Upgrades to Explore
 
-- Replace demo credentials in `/api/v1/auth/token` with a `users` table (`bcrypt` + `sqlc` + `00002_create_users.sql`) and refresh token rotation.
+- Replace demo credentials in `/api/v1/auth/token` with a `users` table (`bcrypt` + `sqlc` + `00004_create_users.sql`) and refresh token rotation.
 - Add OpenTelemetry tracing (`otelecho` + `otelpgx`) exporting spans to Jaeger or Grafana Tempo.
 - Add Prometheus metrics (`/metrics`) with `echo-contrib/echoprometheus`.

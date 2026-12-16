@@ -80,10 +80,11 @@ import { Steps, Aside, Badge } from '@astrojs/starlight/components';
 ## Files to Study
 
 - `internal/platform/httpserver/server.go`
+- `internal/platform/httpserver/ratelimit.go`
 - `internal/platform/httpserver/error_handler.go`
 - `internal/platform/httpserver/server_test.go`
 
 ## Hands-On Exercise
 
-1. Add Echo's built-in `echomw.RateLimiter(echomw.NewRateLimiterMemoryStore(20))` behind a `RATE_LIMIT_RPS` config option.
-2. Add a test in `server_test.go` verifying burst requests receive HTTP `429 Too Many Requests`.
+1. Add Echo's built-in `echomw.GzipWithConfig` compression middleware (skipping `/healthz` and responses smaller than 1 KB) behind a `COMPRESSION_ENABLED` config option.
+2. Add a test in `server_test.go` verifying responses include `Content-Encoding: gzip` when `Accept-Encoding: gzip` is sent, and that oversized payloads exceeding `BODY_LIMIT` return RFC 9457 `413 Request Entity Too Large`.

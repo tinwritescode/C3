@@ -1,3 +1,8 @@
+# Environment files (keep .env.example tracked, never commit local secrets)
+.env
+.env.*
+!.env.example
+
 # Binaries and build outputs
 *.exe
 *.exe~
