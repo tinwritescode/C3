@@ -33,19 +33,22 @@ type Config struct {
 	RateLimitBurst     int           `env:"RATE_LIMIT_BURST" envDefault:"40"`
 	AuthRateLimitRPS   float64       `env:"AUTH_RATE_LIMIT_RPS" envDefault:"2"`
 	AuthRateLimitBurst int           `env:"AUTH_RATE_LIMIT_BURST" envDefault:"5"`
+	TrustProxyHeaders  bool          `env:"TRUST_PROXY_HEADERS" envDefault:"false"`
 	IdempotencyTTL     time.Duration `env:"IDEMPOTENCY_TTL" envDefault:"24h"`
 
 	// JWT & authentication settings (echo-jwt/v4 + golang-jwt/jwt/v5 + OIDC + Passwordless).
-	JWTSecret               string        `env:"JWT_SECRET" envDefault:"dev-only-change-me-in-production-32bytes"`
-	JWTIssuer               string        `env:"JWT_ISSUER" envDefault:"c3-api"`
-	JWTTTL                  time.Duration `env:"JWT_TTL" envDefault:"1h"`
-	RefreshTokenTTL         time.Duration `env:"REFRESH_TOKEN_TTL" envDefault:"720h"`
-	PasswordlessTTL         time.Duration `env:"PASSWORDLESS_TTL" envDefault:"10m"`
-	PasswordlessMaxAttempts int32         `env:"PASSWORDLESS_MAX_ATTEMPTS" envDefault:"5"`
-	PublicBaseURL           string        `env:"PUBLIC_BASE_URL" envDefault:"http://localhost:8080"`
-	AuthDemoEnabled         bool          `env:"AUTH_DEMO_ENABLED" envDefault:"true"`
-	AuthDemoUsername        string        `env:"AUTH_DEMO_USERNAME" envDefault:"demo"`
-	AuthDemoPassword        string        `env:"AUTH_DEMO_PASSWORD" envDefault:"demo1234"`
+	JWTSecret                  string        `env:"JWT_SECRET" envDefault:"dev-only-change-me-in-production-32bytes"`
+	JWTIssuer                  string        `env:"JWT_ISSUER" envDefault:"c3-api"`
+	JWTTTL                     time.Duration `env:"JWT_TTL" envDefault:"1h"`
+	RefreshTokenTTL            time.Duration `env:"REFRESH_TOKEN_TTL" envDefault:"720h"`
+	PasswordlessTTL            time.Duration `env:"PASSWORDLESS_TTL" envDefault:"10m"`
+	PasswordlessMaxAttempts    int32         `env:"PASSWORDLESS_MAX_ATTEMPTS" envDefault:"5"`
+	PasswordlessResendCooldown time.Duration `env:"PASSWORDLESS_RESEND_COOLDOWN" envDefault:"60s"`
+	PublicBaseURL              string        `env:"PUBLIC_BASE_URL" envDefault:"http://localhost:8080"`
+	FrontendBaseURL            string        `env:"FRONTEND_BASE_URL" envDefault:"http://localhost:4321"`
+	AuthDemoEnabled            bool          `env:"AUTH_DEMO_ENABLED" envDefault:"false"`
+	AuthDemoUsername           string        `env:"AUTH_DEMO_USERNAME" envDefault:"demo"`
+	AuthDemoPassword           string        `env:"AUTH_DEMO_PASSWORD" envDefault:"demo1234"`
 
 	// OpenID Connect (OIDC Core 1.0 + OAuth 2.1 PKCE S256) settings.
 	// Leave client ID/secret empty until credentials are provisioned; C3 boots cleanly
@@ -60,15 +63,17 @@ type Config struct {
 	OIDCCustomClientID         string        `env:"OIDC_CUSTOM_CLIENT_ID"`
 	OIDCCustomClientSecret     string        `env:"OIDC_CUSTOM_CLIENT_SECRET"`
 	OIDCCustomRedirectURL      string        `env:"OIDC_CUSTOM_REDIRECT_URL"`
+	OIDCCustomTrustEmailLink   bool          `env:"OIDC_CUSTOM_TRUST_EMAIL_LINK" envDefault:"false"`
 
 	// Pluggable transactional email settings for Passwordless OTP / Magic Link delivery.
-	MailerProvider string `env:"MAILER_PROVIDER" envDefault:"log"`
-	MailerFrom     string `env:"MAILER_FROM" envDefault:"C3 Auth <no-reply@c3.local>"`
-	ResendAPIKey   string `env:"RESEND_API_KEY"`
-	SMTPHost       string `env:"SMTP_HOST"`
-	SMTPPort       int    `env:"SMTP_PORT" envDefault:"587"`
-	SMTPUsername   string `env:"SMTP_USERNAME"`
-	SMTPPassword   string `env:"SMTP_PASSWORD"`
+	MailerProvider       string `env:"MAILER_PROVIDER" envDefault:"log"`
+	MailerAllowLogInProd bool   `env:"MAILER_ALLOW_LOG_IN_PROD" envDefault:"false"`
+	MailerFrom           string `env:"MAILER_FROM" envDefault:"C3 Auth <no-reply@c3.local>"`
+	ResendAPIKey         string `env:"RESEND_API_KEY"`
+	SMTPHost             string `env:"SMTP_HOST"`
+	SMTPPort             int    `env:"SMTP_PORT" envDefault:"587"`
+	SMTPUsername         string `env:"SMTP_USERNAME"`
+	SMTPPassword         string `env:"SMTP_PASSWORD"`
 
 	// PostgreSQL & startup migration settings.
 	DatabaseURL       string        `env:"DATABASE_URL" envDefault:"postgres://postgres:postgres@localhost:5432/c3?sslmode=disable"`
@@ -90,8 +95,13 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, fmt.Errorf("parse config from env: %w", err)
 	}
-	if cfg.IsProduction() && (cfg.JWTSecret == "" || cfg.JWTSecret == DefaultJWTSecret || len(cfg.JWTSecret) < MinProductionJWTSecretBytes) {
-		return Config{}, fmt.Errorf("JWT_SECRET must be set to a strong secret of at least %d bytes in production", MinProductionJWTSecretBytes)
+	if cfg.IsProduction() {
+		if cfg.JWTSecret == "" || cfg.JWTSecret == DefaultJWTSecret || len(cfg.JWTSecret) < MinProductionJWTSecretBytes {
+			return Config{}, fmt.Errorf("JWT_SECRET must be set to a strong secret of at least %d bytes in production", MinProductionJWTSecretBytes)
+		}
+		if (cfg.MailerProvider == "" || cfg.MailerProvider == "log") && !cfg.MailerAllowLogInProd {
+			return Config{}, fmt.Errorf("MAILER_PROVIDER=log is disabled in production to prevent OTP/magic-link log leakage (configure resend/smtp, or set MAILER_ALLOW_LOG_IN_PROD=true only for non-sensitive demos)")
+		}
 	}
 	return cfg, nil
 }

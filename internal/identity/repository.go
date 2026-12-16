@@ -14,47 +14,59 @@ import (
 type Repository interface {
 	UpsertUserByEmail(ctx context.Context, user User) (User, error)
 	GetUserByID(ctx context.Context, id uuid.UUID) (User, error)
-	GetUserByOIDCIdentity(ctx context.Context, provider, subject string) (User, error)
-	LinkUserIdentity(ctx context.Context, ident UserIdentity) (UserIdentity, error)
+	// ResolveOrCreateOIDCUser atomically resolves an existing (issuer, subject) link,
+	// or creates/links the user by verified email when allowAutoLinkByEmail permits it.
+	// If an account with the email already exists and allowAutoLinkByEmail is false,
+	// returns ErrEmailLinkRequiresVerification.
+	ResolveOrCreateOIDCUser(ctx context.Context, user User, ident UserIdentity, allowAutoLinkByEmail bool) (User, error)
 	ListUserIdentities(ctx context.Context, userID uuid.UUID) ([]UserIdentity, error)
 
-	CreateAuthChallenge(ctx context.Context, ch AuthChallenge) error
-	GetLatestActiveChallengeByEmail(ctx context.Context, email string) (AuthChallenge, error)
-	IncrementChallengeAttempts(ctx context.Context, id uuid.UUID) (attempts int32, maxAttempts int32, err error)
-	ConsumeAuthChallenge(ctx context.Context, id uuid.UUID, now time.Time) (bool, error)
+	// CreateAuthChallenge atomically checks the per-email resend cooldown (returning
+	// ErrResendCooldown without invalidating the active challenge if too recent),
+	// invalidates any prior active challenge for ch.Email, and inserts ch.
+	CreateAuthChallenge(ctx context.Context, ch AuthChallenge, resendCooldown time.Duration) error
+	// VerifyAndConsumeOTP atomically locks the active challenge for email, verifies
+	// expiry/attempt cap/HMAC digest, and either increments attempts or marks consumed
+	// inside a single transaction (zero TOCTOU race).
+	VerifyAndConsumeOTP(ctx context.Context, email string, checkDigest func(ch AuthChallenge) bool, now time.Time) (AuthChallenge, error)
 	ConsumeAuthChallengeByMagicHash(ctx context.Context, magicHash string, now time.Time) (AuthChallenge, error)
 
 	SaveOIDCState(ctx context.Context, state OIDCState) error
 	ConsumeOIDCState(ctx context.Context, stateHash, provider string, now time.Time) (OIDCState, error)
 
+	SaveOIDCExchangeCode(ctx context.Context, code OIDCExchangeCode) error
+	ConsumeOIDCExchangeCode(ctx context.Context, codeHash string, now time.Time) (User, error)
+
 	CreateRefreshToken(ctx context.Context, tok RefreshToken) error
-	// RotateRefreshToken atomically verifies oldTokenHash, revokes the entire
-	// token family if reuse is detected (returning ErrRefreshTokenReused), or
-	// marks the old token rotated and inserts nextTok inside one transaction.
+	// RotateRefreshToken serializes mutations by family_id, revokes the entire family
+	// when a previously rotated token is replayed (ErrRefreshTokenReused), rejects
+	// normally logged-out tokens (ErrInvalidRefreshToken), or rotates atomically.
 	RotateRefreshToken(ctx context.Context, oldTokenHash string, nextTok RefreshToken, now time.Time) (User, RefreshToken, error)
 	RevokeRefreshTokenFamilyByHash(ctx context.Context, tokenHash string, now time.Time) error
 }
 
 // MemoryRepository is a thread-safe in-memory Repository implementation for fast unit tests.
 type MemoryRepository struct {
-	mu          sync.Mutex
-	users       map[uuid.UUID]User
-	usersByMail map[string]uuid.UUID
-	identities  map[string]UserIdentity // key: provider + "\n" + subject
-	challenges  map[uuid.UUID]AuthChallenge
-	oidcStates  map[string]OIDCState // key: stateHash
-	refreshToks map[string]RefreshToken
+	mu            sync.Mutex
+	users         map[uuid.UUID]User
+	usersByMail   map[string]uuid.UUID
+	identities    map[string]UserIdentity // key: issuer + "\n" + subject
+	challenges    map[uuid.UUID]AuthChallenge
+	oidcStates    map[string]OIDCState        // key: stateHash
+	exchangeCodes map[string]OIDCExchangeCode // key: codeHash
+	refreshToks   map[string]RefreshToken
 }
 
 // NewMemoryRepository constructs an empty thread-safe MemoryRepository.
 func NewMemoryRepository() *MemoryRepository {
 	return &MemoryRepository{
-		users:       make(map[uuid.UUID]User),
-		usersByMail: make(map[string]uuid.UUID),
-		identities:  make(map[string]UserIdentity),
-		challenges:  make(map[uuid.UUID]AuthChallenge),
-		oidcStates:  make(map[string]OIDCState),
-		refreshToks: make(map[string]RefreshToken),
+		users:         make(map[uuid.UUID]User),
+		usersByMail:   make(map[string]uuid.UUID),
+		identities:    make(map[string]UserIdentity),
+		challenges:    make(map[uuid.UUID]AuthChallenge),
+		oidcStates:    make(map[string]OIDCState),
+		exchangeCodes: make(map[string]OIDCExchangeCode),
+		refreshToks:   make(map[string]RefreshToken),
 	}
 }
 
@@ -62,7 +74,10 @@ func NewMemoryRepository() *MemoryRepository {
 func (r *MemoryRepository) UpsertUserByEmail(_ context.Context, u User) (User, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.upsertUserLocked(u), nil
+}
 
+func (r *MemoryRepository) upsertUserLocked(u User) User {
 	if existingID, ok := r.usersByMail[u.Email]; ok {
 		existing := r.users[existingID]
 		if u.DisplayName != "" {
@@ -74,12 +89,11 @@ func (r *MemoryRepository) UpsertUserByEmail(_ context.Context, u User) (User, e
 		}
 		existing.UpdatedAt = u.UpdatedAt
 		r.users[existingID] = existing
-		return existing, nil
+		return existing
 	}
-
 	r.users[u.ID] = u
 	r.usersByMail[u.Email] = u.ID
-	return u, nil
+	return u
 }
 
 // GetUserByID fetches a user by UUID.
@@ -94,35 +108,31 @@ func (r *MemoryRepository) GetUserByID(_ context.Context, id uuid.UUID) (User, e
 	return u, nil
 }
 
-// GetUserByOIDCIdentity resolves the owning User for a linked (provider, subject) pair.
-func (r *MemoryRepository) GetUserByOIDCIdentity(_ context.Context, provider, subject string) (User, error) {
+// ResolveOrCreateOIDCUser resolves an existing (issuer, subject) link or creates/links the user safely.
+func (r *MemoryRepository) ResolveOrCreateOIDCUser(_ context.Context, candidate User, ident UserIdentity, allowAutoLinkByEmail bool) (User, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	ident, ok := r.identities[provider+"\n"+subject]
-	if !ok {
-		return User{}, ErrUserNotFound
+	k := ident.Issuer + "\n" + ident.ProviderSubject
+	if existingIdent, ok := r.identities[k]; ok {
+		existingIdent.Provider = ident.Provider
+		existingIdent.Email = ident.Email
+		r.identities[k] = existingIdent
+		u, exists := r.users[existingIdent.UserID]
+		if !exists {
+			return User{}, ErrUserNotFound
+		}
+		return u, nil
 	}
-	u, ok := r.users[ident.UserID]
-	if !ok {
-		return User{}, ErrUserNotFound
-	}
-	return u, nil
-}
 
-// LinkUserIdentity associates an external OIDC identity with a User.
-func (r *MemoryRepository) LinkUserIdentity(_ context.Context, ident UserIdentity) (UserIdentity, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	k := ident.Provider + "\n" + ident.ProviderSubject
-	if existing, ok := r.identities[k]; ok {
-		existing.Email = ident.Email
-		r.identities[k] = existing
-		return existing, nil
+	if _, emailExists := r.usersByMail[candidate.Email]; emailExists && !allowAutoLinkByEmail {
+		return User{}, ErrEmailLinkRequiresVerification
 	}
+
+	user := r.upsertUserLocked(candidate)
+	ident.UserID = user.ID
 	r.identities[k] = ident
-	return ident, nil
+	return user, nil
 }
 
 // ListUserIdentities lists all OIDC identities linked to userID.
@@ -139,10 +149,20 @@ func (r *MemoryRepository) ListUserIdentities(_ context.Context, userID uuid.UUI
 	return out, nil
 }
 
-// CreateAuthChallenge invalidates any prior unconsumed challenges for ch.Email and stores ch.
-func (r *MemoryRepository) CreateAuthChallenge(_ context.Context, ch AuthChallenge) error {
+// CreateAuthChallenge enforces resend cooldown, invalidates prior unconsumed challenges for ch.Email, and stores ch.
+func (r *MemoryRepository) CreateAuthChallenge(_ context.Context, ch AuthChallenge, resendCooldown time.Duration) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+
+	if resendCooldown > 0 {
+		for _, existing := range r.challenges {
+			if existing.Email == ch.Email && existing.ConsumedAt == nil &&
+				existing.ExpiresAt.After(ch.CreatedAt) &&
+				ch.CreatedAt.Sub(existing.CreatedAt) < resendCooldown {
+				return ErrResendCooldown
+			}
+		}
+	}
 
 	for id, existing := range r.challenges {
 		if existing.Email == ch.Email && existing.ConsumedAt == nil {
@@ -155,8 +175,8 @@ func (r *MemoryRepository) CreateAuthChallenge(_ context.Context, ch AuthChallen
 	return nil
 }
 
-// GetLatestActiveChallengeByEmail returns the most recent unconsumed challenge for email.
-func (r *MemoryRepository) GetLatestActiveChallengeByEmail(_ context.Context, email string) (AuthChallenge, error) {
+// VerifyAndConsumeOTP atomically verifies and consumes the active OTP challenge for email.
+func (r *MemoryRepository) VerifyAndConsumeOTP(_ context.Context, email string, checkDigest func(ch AuthChallenge) bool, now time.Time) (AuthChallenge, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -170,39 +190,26 @@ func (r *MemoryRepository) GetLatestActiveChallengeByEmail(_ context.Context, em
 			latest = &cp
 		}
 	}
-	if latest == nil {
+	if latest == nil || !latest.ExpiresAt.After(now) {
 		return AuthChallenge{}, ErrInvalidOTPCode
 	}
-	return *latest, nil
-}
-
-// IncrementChallengeAttempts increments failed OTP attempts on an active challenge.
-func (r *MemoryRepository) IncrementChallengeAttempts(_ context.Context, id uuid.UUID) (int32, int32, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	ch, ok := r.challenges[id]
-	if !ok || ch.ConsumedAt != nil {
-		return 0, 0, ErrInvalidOTPCode
+	if latest.Attempts >= latest.MaxAttempts {
+		return AuthChallenge{}, ErrTooManyAttempts
 	}
-	ch.Attempts++
-	r.challenges[id] = ch
-	return ch.Attempts, ch.MaxAttempts, nil
-}
 
-// ConsumeAuthChallenge atomically marks an unexpired, unexhausted challenge consumed.
-func (r *MemoryRepository) ConsumeAuthChallenge(_ context.Context, id uuid.UUID, now time.Time) (bool, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	ch, ok := r.challenges[id]
-	if !ok || ch.ConsumedAt != nil || !ch.ExpiresAt.After(now) || ch.Attempts >= ch.MaxAttempts {
-		return false, nil
+	if !checkDigest(*latest) {
+		latest.Attempts++
+		r.challenges[latest.ID] = *latest
+		if latest.Attempts >= latest.MaxAttempts {
+			return AuthChallenge{}, ErrTooManyAttempts
+		}
+		return AuthChallenge{}, ErrInvalidOTPCode
 	}
+
 	t := now
-	ch.ConsumedAt = &t
-	r.challenges[id] = ch
-	return true, nil
+	latest.ConsumedAt = &t
+	r.challenges[latest.ID] = *latest
+	return *latest, nil
 }
 
 // ConsumeAuthChallengeByMagicHash atomically consumes a challenge matching magicHash.
@@ -225,7 +232,7 @@ func (r *MemoryRepository) ConsumeAuthChallengeByMagicHash(_ context.Context, ma
 	return AuthChallenge{}, ErrInvalidMagicToken
 }
 
-// SaveOIDCState persists a server-side CSRF state, nonce, and PKCE verifier.
+// SaveOIDCState persists a server-side CSRF state, browser binding hash, nonce, and PKCE verifier.
 func (r *MemoryRepository) SaveOIDCState(_ context.Context, state OIDCState) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -234,7 +241,7 @@ func (r *MemoryRepository) SaveOIDCState(_ context.Context, state OIDCState) err
 	return nil
 }
 
-// ConsumeOIDCState atomically retrieves and deletes a matching unexpired OIDC state.
+// ConsumeOIDCState atomically retrieves and deletes a matching OIDC state, rejecting expired ones.
 func (r *MemoryRepository) ConsumeOIDCState(_ context.Context, stateHash, provider string, now time.Time) (OIDCState, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -250,6 +257,35 @@ func (r *MemoryRepository) ConsumeOIDCState(_ context.Context, stateHash, provid
 	return st, nil
 }
 
+// SaveOIDCExchangeCode stores a short-lived single-use SPA handoff code.
+func (r *MemoryRepository) SaveOIDCExchangeCode(_ context.Context, code OIDCExchangeCode) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.exchangeCodes[code.CodeHash] = code
+	return nil
+}
+
+// ConsumeOIDCExchangeCode atomically consumes a single-use exchange code and returns the owning user.
+func (r *MemoryRepository) ConsumeOIDCExchangeCode(_ context.Context, codeHash string, now time.Time) (User, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	rec, ok := r.exchangeCodes[codeHash]
+	if !ok {
+		return User{}, ErrInvalidExchangeCode
+	}
+	delete(r.exchangeCodes, codeHash)
+	if !rec.ExpiresAt.After(now) {
+		return User{}, ErrInvalidExchangeCode
+	}
+	u, exists := r.users[rec.UserID]
+	if !exists {
+		return User{}, ErrInvalidExchangeCode
+	}
+	return u, nil
+}
+
 // CreateRefreshToken inserts a new hashed refresh token.
 func (r *MemoryRepository) CreateRefreshToken(_ context.Context, tok RefreshToken) error {
 	r.mu.Lock()
@@ -259,7 +295,8 @@ func (r *MemoryRepository) CreateRefreshToken(_ context.Context, tok RefreshToke
 	return nil
 }
 
-// RotateRefreshToken atomically rotates a valid token or revokes its entire family on reuse.
+// RotateRefreshToken atomically rotates a valid token, revokes its entire family on reuse,
+// or rejects normally logged-out/expired tokens.
 func (r *MemoryRepository) RotateRefreshToken(_ context.Context, oldTokenHash string, nextTok RefreshToken, now time.Time) (User, RefreshToken, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -269,9 +306,8 @@ func (r *MemoryRepository) RotateRefreshToken(_ context.Context, oldTokenHash st
 		return User{}, RefreshToken{}, ErrInvalidRefreshToken
 	}
 
-	// RFC 9700 reuse detection: presenting an already-rotated or revoked refresh token
-	// indicates theft or replay -> immediately revoke the entire token family.
-	if existing.RevokedAt != nil || existing.ReplacedByID != nil {
+	// RFC 9700 reuse detection: presenting an already-ROTATED token indicates replay/theft.
+	if existing.ReplacedByID != nil {
 		for h, tok := range r.refreshToks {
 			if tok.FamilyID == existing.FamilyID && tok.RevokedAt == nil {
 				t := now
@@ -282,7 +318,8 @@ func (r *MemoryRepository) RotateRefreshToken(_ context.Context, oldTokenHash st
 		return User{}, RefreshToken{}, ErrRefreshTokenReused
 	}
 
-	if !existing.ExpiresAt.After(now) {
+	// Cleanly logged-out or expired token (not rotated) -> standard invalid refresh token.
+	if existing.RevokedAt != nil || !existing.ExpiresAt.After(now) {
 		return User{}, RefreshToken{}, ErrInvalidRefreshToken
 	}
 

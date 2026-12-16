@@ -15,28 +15,40 @@ SELECT id, email, display_name, role, email_verified_at, created_at, updated_at
 FROM users
 WHERE id = $1;
 
--- name: GetUserByEmail :one
-SELECT id, email, display_name, role, email_verified_at, created_at, updated_at
-FROM users
-WHERE email = $1;
+-- name: UserExistsByEmail :one
+SELECT EXISTS(SELECT 1 FROM users WHERE email = $1);
 
--- name: GetUserIdentityByProviderSubject :one
-SELECT id, user_id, provider, provider_subject, email, created_at
-FROM user_identities
-WHERE provider = $1 AND provider_subject = $2;
+-- name: GetUserByIssuerSubject :one
+SELECT u.id, u.email, u.display_name, u.role, u.email_verified_at, u.created_at, u.updated_at
+FROM user_identities ui
+JOIN users u ON u.id = ui.user_id
+WHERE ui.issuer = $1 AND ui.provider_subject = $2;
 
 -- name: LinkUserIdentity :one
-INSERT INTO user_identities (id, user_id, provider, provider_subject, email, created_at)
-VALUES ($1, $2, $3, $4, $5, $6)
-ON CONFLICT (provider, provider_subject) DO UPDATE
-SET email = EXCLUDED.email
-RETURNING id, user_id, provider, provider_subject, email, created_at;
+INSERT INTO user_identities (id, user_id, provider, issuer, provider_subject, email, created_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7)
+ON CONFLICT (issuer, provider_subject) DO UPDATE
+SET provider = EXCLUDED.provider,
+    email = EXCLUDED.email
+RETURNING id, user_id, provider, issuer, provider_subject, email, created_at;
 
 -- name: ListUserIdentitiesByUserID :many
-SELECT id, user_id, provider, provider_subject, email, created_at
+SELECT id, user_id, provider, issuer, provider_subject, email, created_at
 FROM user_identities
 WHERE user_id = $1
 ORDER BY created_at ASC, id ASC;
+
+-- name: AcquireAdvisoryXactLock :exec
+SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0));
+
+-- name: GetLatestActiveChallengeByEmailForUpdate :one
+SELECT id, email, otp_hash, magic_token_hash, attempts, max_attempts, expires_at, consumed_at, created_at
+FROM auth_challenges
+WHERE email = $1
+  AND consumed_at IS NULL
+ORDER BY created_at DESC
+LIMIT 1
+FOR UPDATE;
 
 -- name: InvalidateActiveChallengesByEmail :exec
 UPDATE auth_challenges
@@ -47,14 +59,6 @@ WHERE email = $1
 -- name: CreateAuthChallenge :exec
 INSERT INTO auth_challenges (id, email, otp_hash, magic_token_hash, attempts, max_attempts, expires_at, consumed_at, created_at)
 VALUES ($1, $2, $3, $4, 0, $5, $6, NULL, $7);
-
--- name: GetLatestActiveChallengeByEmail :one
-SELECT id, email, otp_hash, magic_token_hash, attempts, max_attempts, expires_at, consumed_at, created_at
-FROM auth_challenges
-WHERE email = $1
-  AND consumed_at IS NULL
-ORDER BY created_at DESC
-LIMIT 1;
 
 -- name: IncrementChallengeAttempts :one
 UPDATE auth_challenges
@@ -79,19 +83,32 @@ WHERE magic_token_hash = $1
 RETURNING id, email, otp_hash, magic_token_hash, attempts, max_attempts, expires_at, consumed_at, created_at;
 
 -- name: InsertOIDCState :exec
-INSERT INTO oidc_auth_states (state_hash, provider, nonce, pkce_verifier, redirect_to, expires_at, created_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7);
+INSERT INTO oidc_auth_states (state_hash, provider, browser_binding_hash, nonce, pkce_verifier, redirect_to, expires_at, created_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8);
 
 -- name: ConsumeOIDCState :one
 DELETE FROM oidc_auth_states
 WHERE state_hash = $1
   AND provider = $2
-  AND expires_at > $3
-RETURNING state_hash, provider, nonce, pkce_verifier, redirect_to, expires_at, created_at;
+RETURNING state_hash, provider, browser_binding_hash, nonce, pkce_verifier, redirect_to, expires_at, created_at;
+
+-- name: InsertOIDCExchangeCode :exec
+INSERT INTO oidc_exchange_codes (code_hash, user_id, expires_at, created_at)
+VALUES ($1, $2, $3, $4);
+
+-- name: ConsumeOIDCExchangeCode :one
+DELETE FROM oidc_exchange_codes
+WHERE code_hash = $1
+RETURNING code_hash, user_id, expires_at, created_at;
 
 -- name: InsertRefreshToken :exec
 INSERT INTO refresh_tokens (id, family_id, user_id, token_hash, expires_at, revoked_at, replaced_by_id, created_at)
 VALUES ($1, $2, $3, $4, $5, NULL, NULL, $6);
+
+-- name: GetRefreshTokenFamilyByHash :one
+SELECT family_id
+FROM refresh_tokens
+WHERE token_hash = $1;
 
 -- name: GetRefreshTokenByHashForUpdate :one
 SELECT id, family_id, user_id, token_hash, expires_at, revoked_at, replaced_by_id, created_at

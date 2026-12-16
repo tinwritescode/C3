@@ -2,6 +2,7 @@ package identity_test
 
 import (
 	"context"
+	"net/url"
 	"os"
 	"testing"
 	"time"
@@ -48,66 +49,74 @@ func TestPostgresIdentityIntegration(t *testing.T) {
 			DisplayName: "Google",
 			Issuer:      identity.GoogleIssuerURL,
 		},
+		trustEmailLink: true,
 		claims: identity.OIDCClaims{
+			Issuer:        identity.GoogleIssuerURL,
 			Subject:       "pg-sub-" + uuid.NewString(),
-			Email:         "pg-" + uuid.NewString() + "@example.com",
+			Email:         "pg-" + uuid.NewString() + "@gmail.com",
 			EmailVerified: true,
 			DisplayName:   "Postgres User",
 		},
 	}
 
 	repo := identity.NewPostgresRepository(pool)
-	svc := identity.NewService(repo, tm, mail, []identity.OIDCProvider{googleStub}, identity.ServiceConfig{
-		PublicBaseURL:          "https://c3-api.example.com",
-		PasswordlessTTL:        10 * time.Minute,
-		PasswordlessMaxAttempt: 3,
-		OIDCStateTTL:           10 * time.Minute,
-		RefreshTokenTTL:        24 * time.Hour,
+	svc, err := identity.NewService(repo, tm, mail, []identity.OIDCProvider{googleStub}, identity.ServiceConfig{
+		FrontendBaseURL:            "https://app.example.com",
+		OTPSecret:                  "pg-identity-test-secret-32-bytes!",
+		PasswordlessTTL:            10 * time.Minute,
+		PasswordlessMaxAttempt:     3,
+		PasswordlessResendCooldown: 0,
+		OIDCStateTTL:               10 * time.Minute,
+		RefreshTokenTTL:            24 * time.Hour,
+		AllowedRedirectOrigins:     []string{"https://app.example.com"},
 	}, zap.NewNop())
+	require.NoError(t, err)
 
 	email := googleStub.claims.Email
 
-	// 1. Passwordless OTP against real PostgreSQL.
+	// 1. Passwordless OTP against real PostgreSQL (atomic FOR UPDATE lock + consumption).
 	require.NoError(t, svc.StartPasswordless(ctx, email))
 	otp := otpRegex.FindStringSubmatch(mail.last().TextBody)[1]
 	pwPair, err := svc.VerifyPasswordlessOTP(ctx, email, otp)
 	require.NoError(t, err)
 	assert.Equal(t, email, pwPair.User.Email)
 
-	// Replaying consumed OTP fails in Postgres.
 	_, err = svc.VerifyPasswordlessOTP(ctx, email, otp)
 	require.ErrorIs(t, err, identity.ErrInvalidOTPCode)
 
-	// 2. Google OIDC login links to the SAME Postgres user & consumes state atomically.
-	_, err = svc.StartOIDC(ctx, "google", "")
+	// 2. Google OIDC login with browser binding + 60s exchange code links to SAME Postgres user.
+	startRes, err := svc.StartOIDC(ctx, "google", "https://app.example.com/cb")
 	require.NoError(t, err)
-	oidcPair, _, err := svc.CompleteOIDC(ctx, "google", googleStub.lastState, "pg-code")
+	cbRes, err := svc.CompleteOIDC(ctx, "google", googleStub.lastState, "pg-code", "", startRes.BrowserBindingCookie)
+	require.NoError(t, err)
+	parsedRedirect, err := url.Parse(cbRes.RedirectURL)
+	require.NoError(t, err)
+	oidcPair, err := svc.ExchangeOIDCCode(ctx, parsedRedirect.Query().Get("code"))
 	require.NoError(t, err)
 	assert.Equal(t, pwPair.User.ID, oidcPair.User.ID)
 
-	_, _, err = svc.CompleteOIDC(ctx, "google", googleStub.lastState, "pg-code")
+	// Replaying state fails.
+	_, err = svc.CompleteOIDC(ctx, "google", googleStub.lastState, "pg-code", "", startRes.BrowserBindingCookie)
 	require.ErrorIs(t, err, identity.ErrInvalidOIDCState)
 
 	prof, err := svc.GetProfile(ctx, oidcPair.User.ID)
 	require.NoError(t, err)
 	require.Len(t, prof.Identities, 1)
-	assert.Equal(t, "google", prof.Identities[0].Provider)
+	assert.Equal(t, identity.GoogleIssuerURL, prof.Identities[0].Issuer)
 
-	// 3. Transactional Refresh Token rotation & RFC 9700 family reuse revocation in Postgres.
+	// 3. Family-serialized Refresh Token rotation & RFC 9700 reuse revocation in Postgres.
 	rot1, err := svc.Refresh(ctx, oidcPair.RefreshToken)
 	require.NoError(t, err)
 	assert.NotEqual(t, oidcPair.RefreshToken, rot1.RefreshToken)
 
-	// Presenting old token revokes the whole family in Postgres (commits revocation!).
 	_, err = svc.Refresh(ctx, oidcPair.RefreshToken)
 	require.ErrorIs(t, err, identity.ErrRefreshTokenReused)
 
-	// Even the newly rotated token in the same family is now revoked!
 	_, err = svc.Refresh(ctx, rot1.RefreshToken)
-	require.ErrorIs(t, err, identity.ErrRefreshTokenReused)
+	require.ErrorIs(t, err, identity.ErrInvalidRefreshToken)
 
-	// 4. Logout revokes active session family cleanly.
+	// 4. Clean logout revokes session family without raising a false reuse alert.
 	require.NoError(t, svc.Logout(ctx, pwPair.RefreshToken))
 	_, err = svc.Refresh(ctx, pwPair.RefreshToken)
-	require.ErrorIs(t, err, identity.ErrRefreshTokenReused)
+	require.ErrorIs(t, err, identity.ErrInvalidRefreshToken)
 }

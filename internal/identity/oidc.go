@@ -3,9 +3,11 @@ package identity
 import (
 	"context"
 	"crypto/subtle"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 
 	"github.com/coreos/go-oidc/v3/oidc"
@@ -15,45 +17,50 @@ import (
 // GoogleIssuerURL is Google's canonical OpenID Connect Core 1.0 discovery issuer.
 const GoogleIssuerURL = "https://accounts.google.com"
 
+var validProviderNameRegex = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+
 // OIDCProvider abstracts OpenID Connect discovery, authorization URL generation
-// (with PKCE S256 + nonce), token exchange, and ID Token cryptographic verification.
-// Keeping this seam narrow lets Google, Auth0, Okta, Keycloak, and test fakes
-// plug into identity.Service interchangeably.
+// (with PKCE S256 + nonce), token exchange, ID Token cryptographic verification,
+// and issuer-specific email auto-linking policy.
 type OIDCProvider interface {
 	Info() ProviderInfo
 	AuthCodeURL(state, nonce, codeVerifier string) string
 	ExchangeAndVerify(ctx context.Context, code, codeVerifier, expectedNonce string) (OIDCClaims, error)
+	TrustsEmailForAutoLinking(claims OIDCClaims) bool
 }
 
 // OIDCProviderConfig configures a standards-compliant OIDC provider backed by
 // github.com/coreos/go-oidc/v3 and golang.org/x/oauth2.
 type OIDCProviderConfig struct {
-	Name         string
-	DisplayName  string
-	IssuerURL    string
-	ClientID     string
-	ClientSecret string
-	RedirectURL  string
-	Scopes       []string
-	HTTPClient   *http.Client // Optional custom client (useful for tests/timeouts)
+	Name                 string
+	DisplayName          string
+	IssuerURL            string
+	ClientID             string
+	ClientSecret         string
+	RedirectURL          string
+	Scopes               []string
+	TrustEmailForLinking bool         // Explicit opt-in for non-Google custom IdPs; Google uses Gmail/Workspace `hd` policy
+	HTTPClient           *http.Client // Optional custom client (useful for tests/timeouts)
 }
 
 // CoreOSOIDCProvider implements OIDCProvider using coreos/go-oidc/v3 (discovery,
-// JWKS rotation, RS256/ES256 ID Token signature/aud/iss/exp verification) and
+// JWKS rotation, RS256/ES256 ID Token signature/aud/iss/exp/azp verification) and
 // golang.org/x/oauth2 (Authorization Code + RFC 7636 PKCE S256).
 type CoreOSOIDCProvider struct {
-	info       ProviderInfo
-	oauth2Cfg  oauth2.Config
-	verifier   *oidc.IDTokenVerifier
-	httpClient *http.Client
+	info                 ProviderInfo
+	clientID             string
+	trustEmailForLinking bool
+	oauth2Cfg            oauth2.Config
+	verifier             *oidc.IDTokenVerifier
+	httpClient           *http.Client
 }
 
 // NewCoreOSOIDCProvider performs OIDC Discovery against cfg.IssuerURL
 // (`/.well-known/openid-configuration`) and configures an ID Token verifier.
 func NewCoreOSOIDCProvider(ctx context.Context, cfg OIDCProviderConfig) (*CoreOSOIDCProvider, error) {
 	name := strings.ToLower(strings.TrimSpace(cfg.Name))
-	if name == "" {
-		return nil, errors.New("oidc provider name must not be empty")
+	if !validProviderNameRegex.MatchString(name) {
+		return nil, fmt.Errorf("oidc provider name %q must match %s", name, validProviderNameRegex.String())
 	}
 	if strings.TrimSpace(cfg.IssuerURL) == "" {
 		return nil, fmt.Errorf("oidc provider %q: issuer URL must not be empty", name)
@@ -80,6 +87,7 @@ func NewCoreOSOIDCProvider(ctx context.Context, cfg OIDCProviderConfig) (*CoreOS
 	}
 	displayName := strings.TrimSpace(cfg.DisplayName)
 	if displayName == "" {
+		// Safe ASCII capitalization because name is validated against validProviderNameRegex.
 		displayName = strings.ToUpper(name[:1]) + name[1:]
 	}
 
@@ -89,6 +97,8 @@ func NewCoreOSOIDCProvider(ctx context.Context, cfg OIDCProviderConfig) (*CoreOS
 			DisplayName: displayName,
 			Issuer:      cfg.IssuerURL,
 		},
+		clientID:             cfg.ClientID,
+		trustEmailForLinking: cfg.TrustEmailForLinking,
 		oauth2Cfg: oauth2.Config{
 			ClientID:     cfg.ClientID,
 			ClientSecret: cfg.ClientSecret,
@@ -117,9 +127,12 @@ func (p *CoreOSOIDCProvider) AuthCodeURL(state, nonce, codeVerifier string) stri
 }
 
 // ExchangeAndVerify exchanges the authorization code using the PKCE verifier,
-// validates the returned OIDC ID Token signature, issuer, audience, expiry, and
-// constant-time nonce match, then extracts verified identity claims.
+// validates the returned OIDC ID Token signature, issuer, audience, azp (OIDC Core §3.1.3.7),
+// expiry, and constant-time nonce match, then extracts verified identity claims.
 func (p *CoreOSOIDCProvider) ExchangeAndVerify(ctx context.Context, code, codeVerifier, expectedNonce string) (OIDCClaims, error) {
+	if strings.TrimSpace(expectedNonce) == "" {
+		return OIDCClaims{}, fmt.Errorf("%w: expected nonce must not be empty", ErrOIDCExchangeFailed)
+	}
 	if p.httpClient != nil {
 		ctx = context.WithValue(ctx, oauth2.HTTPClient, p.httpClient)
 	}
@@ -144,19 +157,71 @@ func (p *CoreOSOIDCProvider) ExchangeAndVerify(ctx context.Context, code, codeVe
 	}
 
 	var parsed struct {
-		Subject       string `json:"sub"`
-		Email         string `json:"email"`
-		EmailVerified bool   `json:"email_verified"`
-		Name          string `json:"name"`
+		Subject       string   `json:"sub"`
+		Email         string   `json:"email"`
+		EmailVerified flexBool `json:"email_verified"`
+		Name          string   `json:"name"`
+		HostedDomain  string   `json:"hd"`
+		AuthorizedPty string   `json:"azp"`
 	}
 	if err := idToken.Claims(&parsed); err != nil {
 		return OIDCClaims{}, fmt.Errorf("%w: parse claims: %w", ErrOIDCExchangeFailed, err)
 	}
 
+	// OIDC Core §3.1.3.7: if multiple audiences exist or azp is present, azp MUST match client_id.
+	if (len(idToken.Audience) > 1 || parsed.AuthorizedPty != "") && parsed.AuthorizedPty != p.clientID {
+		return OIDCClaims{}, fmt.Errorf("%w: azp claim does not match client_id", ErrOIDCExchangeFailed)
+	}
+
 	return OIDCClaims{
+		Issuer:        idToken.Issuer,
 		Subject:       parsed.Subject,
 		Email:         parsed.Email,
-		EmailVerified: parsed.EmailVerified,
+		EmailVerified: bool(parsed.EmailVerified),
 		DisplayName:   parsed.Name,
+		HostedDomain:  strings.TrimSpace(parsed.HostedDomain),
 	}, nil
+}
+
+// TrustsEmailForAutoLinking applies an issuer-specific trust policy for silently linking
+// a newly seen (iss, sub) identity to an existing C3 account with the same email:
+//   - Google: trusted ONLY for authoritative Google domains (@gmail.com, @googlemail.com)
+//     or verified Google Workspace domains (`hd` claim present) — never arbitrary third-party
+//     emails that Google previously verified.
+//   - Other OIDC IdPs: trusted ONLY when explicitly opted-in via TrustEmailForLinking.
+func (p *CoreOSOIDCProvider) TrustsEmailForAutoLinking(claims OIDCClaims) bool {
+	if !claims.EmailVerified {
+		return false
+	}
+	if strings.EqualFold(strings.TrimRight(p.info.Issuer, "/"), GoogleIssuerURL) {
+		lowerEmail := strings.ToLower(strings.TrimSpace(claims.Email))
+		return strings.HasSuffix(lowerEmail, "@gmail.com") ||
+			strings.HasSuffix(lowerEmail, "@googlemail.com") ||
+			claims.HostedDomain != ""
+	}
+	return p.trustEmailForLinking
+}
+
+// flexBool unmarshals both JSON booleans (`true`) and string booleans (`"true"`),
+// handling IdPs that emit stringified `email_verified` claims while failing closed on any other value.
+type flexBool bool
+
+func (b *flexBool) UnmarshalJSON(data []byte) error {
+	var rawBool bool
+	if err := json.Unmarshal(data, &rawBool); err == nil {
+		*b = flexBool(rawBool)
+		return nil
+	}
+	var rawStr string
+	if err := json.Unmarshal(data, &rawStr); err == nil {
+		switch strings.ToLower(strings.TrimSpace(rawStr)) {
+		case "true":
+			*b = true
+			return nil
+		case "false", "":
+			*b = false
+			return nil
+		}
+	}
+	return errors.New("invalid boolean value")
 }

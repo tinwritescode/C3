@@ -63,7 +63,7 @@ Every API convention in C3 maps directly to an official specification rather tha
 | **Idempotency** | **`draft-ietf-httpapi-idempotency-key-header`** + **RFC 9651** | PostgreSQL-backed `Idempotency-Key` (`409` in-flight, `422` payload mismatch, `Idempotency-Replayed: true`) |
 | **Optimistic Concurrency** | **RFC 9110** (`ETag` + `If-Match` → `412`) + **RFC 6585** (`428`) | Strong `ETag` on `GET`/`POST`/`PATCH` (`Location` on `201`), partial `COALESCE` + owner-scoped `ANY` / `*` `sqlc` update |
 | **Pagination** | **Google AIP-158** / Stripe Keyset + **RFC 8288** (`Link`) | Generic `CursorPage[T]` with `O(1)` `(owner_id, created_at, id)` index seek + `Link: <...>; rel="next"` |
-| **Rate Limiting** | **RFC 6585 §4** (`429`) + **RFC 9110 §10.2.3** (`Retry-After`) | IP-scoped Echo `RateLimiter` (4× NAT ceiling, stricter on `/api/v1/auth/token`) + post-auth verified JWT `PrincipalRateLimiter` |
+| **Rate Limiting** | **RFC 6585 §4** (`429`) + **RFC 9110 §10.2.3** (`Retry-After`) | IP-scoped Echo `RateLimiter` (4× NAT ceiling, stricter on `/api/v1/auth/*` mutations/OIDC, proxy-aware via `TRUST_PROXY_HEADERS`) + post-auth verified JWT `PrincipalRateLimiter` |
 | **Schema Evolution** | Expand–Contract (**Deprecate-before-Drop**) | `goose/v3` Postgres session advisory lock + automated `migration_guard.go` CI test |
 
 ---

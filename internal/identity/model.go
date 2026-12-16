@@ -13,18 +13,23 @@ import (
 
 // Domain sentinel errors — transport-agnostic and mapped centrally in handler.go.
 var (
-	ErrUserNotFound          = errors.New("user not found")
-	ErrInvalidEmail          = errors.New("valid email address is required")
-	ErrInvalidOTPCode        = errors.New("verification code is invalid or expired")
-	ErrInvalidMagicToken     = errors.New("magic sign-in link is invalid or expired")
-	ErrTooManyAttempts       = errors.New("too many invalid verification attempts; request a new code")
-	ErrProviderNotConfigured = errors.New("requested OIDC provider is not configured")
-	ErrInvalidOIDCState      = errors.New("OIDC state is invalid or expired")
-	ErrInvalidRedirectTarget = errors.New("redirect_to origin is not in the allowed redirect list")
-	ErrUnverifiedOIDCEmail   = errors.New("OIDC provider did not verify this account's email address")
-	ErrOIDCExchangeFailed    = errors.New("failed to verify identity with OIDC provider")
-	ErrInvalidRefreshToken   = errors.New("refresh token is invalid, expired, or revoked")
-	ErrRefreshTokenReused    = errors.New("refresh token reuse detected; session family revoked")
+	ErrUserNotFound                  = errors.New("user not found")
+	ErrInvalidEmail                  = errors.New("valid email address is required")
+	ErrInvalidOTPCode                = errors.New("verification code is invalid or expired")
+	ErrInvalidMagicToken             = errors.New("magic sign-in link is invalid or expired")
+	ErrTooManyAttempts               = errors.New("too many invalid verification attempts; request a new code")
+	ErrResendCooldown                = errors.New("please wait before requesting another sign-in code")
+	ErrProviderNotConfigured         = errors.New("requested OIDC provider is not configured")
+	ErrDuplicateProvider             = errors.New("duplicate OIDC provider name")
+	ErrInvalidOIDCState              = errors.New("OIDC state or browser session binding is invalid or expired")
+	ErrInvalidRedirectTarget         = errors.New("redirect_to origin is not in the allowed redirect list")
+	ErrUnverifiedOIDCEmail           = errors.New("OIDC provider did not verify this account's email address")
+	ErrEmailLinkRequiresVerification = errors.New("an account with this email already exists; sign in with an existing method to link this provider")
+	ErrOIDCExchangeFailed            = errors.New("failed to verify identity with OIDC provider")
+	ErrOIDCAccessDenied              = errors.New("OIDC sign-in was cancelled or denied by the provider")
+	ErrInvalidExchangeCode           = errors.New("OIDC exchange code is invalid or expired")
+	ErrInvalidRefreshToken           = errors.New("refresh token is invalid, expired, or revoked")
+	ErrRefreshTokenReused            = errors.New("refresh token reuse detected; session family revoked")
 )
 
 // User represents a persisted C3 account.
@@ -38,11 +43,12 @@ type User struct {
 	UpdatedAt       time.Time  `json:"updated_at" doc:"UTC last-updated timestamp"`
 }
 
-// UserIdentity links an external OIDC provider subject (e.g., Google sub) to a User.
+// UserIdentity links an external OIDC (issuer, sub) pair to a User per OIDC Core §5.7.
 type UserIdentity struct {
 	ID              uuid.UUID `json:"id" doc:"Unique identity link UUID"`
 	UserID          uuid.UUID `json:"user_id" doc:"Owning C3 user UUID"`
-	Provider        string    `json:"provider" example:"google" doc:"OIDC provider identifier"`
+	Provider        string    `json:"provider" example:"google" doc:"Configured OIDC provider name"`
+	Issuer          string    `json:"issuer" example:"https://accounts.google.com" doc:"Verified OIDC issuer URL (iss claim)"`
 	ProviderSubject string    `json:"provider_subject" doc:"Immutable OIDC sub claim from the provider"`
 	Email           string    `json:"email" example:"alice@example.com" doc:"Email reported by the OIDC provider"`
 	CreatedAt       time.Time `json:"created_at" doc:"UTC link timestamp"`
@@ -54,7 +60,7 @@ type UserProfile struct {
 	Identities []UserIdentity `json:"identities" doc:"External OIDC identities linked to this account"`
 }
 
-// AuthChallenge stores hashed Passwordless OTP and Magic Link credentials (never plaintext).
+// AuthChallenge stores keyed HMAC-SHA256 OTP hashes and SHA-256 Magic Link hashes (never plaintext).
 type AuthChallenge struct {
 	ID             uuid.UUID
 	Email          string
@@ -67,15 +73,24 @@ type AuthChallenge struct {
 	CreatedAt      time.Time
 }
 
-// OIDCState stores single-use server-side CSRF state, OIDC nonce, and PKCE S256 verifier.
+// OIDCState stores single-use server-side CSRF state, browser binding hash, OIDC nonce, and PKCE S256 verifier.
 type OIDCState struct {
-	StateHash    string
-	Provider     string
-	Nonce        string
-	PKCEVerifier string
-	RedirectTo   string
-	ExpiresAt    time.Time
-	CreatedAt    time.Time
+	StateHash          string
+	Provider           string
+	BrowserBindingHash string
+	Nonce              string
+	PKCEVerifier       string
+	RedirectTo         string
+	ExpiresAt          time.Time
+	CreatedAt          time.Time
+}
+
+// OIDCExchangeCode stores a 60-second single-use handoff code exchanged by SPAs via POST /api/v1/auth/oidc/exchange.
+type OIDCExchangeCode struct {
+	CodeHash  string
+	UserID    uuid.UUID
+	ExpiresAt time.Time
+	CreatedAt time.Time
 }
 
 // RefreshToken represents a persisted hashed refresh token participating in a rotation family.
@@ -90,15 +105,29 @@ type RefreshToken struct {
 	CreatedAt    time.Time
 }
 
-// OIDCClaims captures verified identity claims returned by an OIDCProvider.
+// OIDCClaims captures cryptographically verified identity claims returned by an OIDCProvider.
 type OIDCClaims struct {
+	Issuer        string
 	Subject       string
 	Email         string
 	EmailVerified bool
 	DisplayName   string
+	HostedDomain  string // Google Workspace `hd` claim (empty for consumer Gmail/third-party)
 }
 
-// TokenPair is returned after Passwordless verification, OIDC callback, or token refresh.
+// StartOIDCResult holds the authorization URL and the browser-binding cookie value for RFC 9700 CSRF defense.
+type StartOIDCResult struct {
+	AuthorizationURL     string
+	BrowserBindingCookie string
+}
+
+// OIDCCallbackResult holds either a direct TokenPair (API callback) or a safe SPA RedirectURL carrying a 60s single-use code.
+type OIDCCallbackResult struct {
+	TokenPair   *TokenPair
+	RedirectURL string
+}
+
+// TokenPair is returned after Passwordless verification, OIDC completion/exchange, or token refresh.
 type TokenPair struct {
 	AccessToken  string `json:"access_token" doc:"Short-lived HS256 JWT bearer token"`
 	TokenType    string `json:"token_type" example:"Bearer" doc:"OAuth 2.0 token type"`

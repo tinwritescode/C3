@@ -144,13 +144,19 @@ func TestCoreOSOIDCProviderEndToEndWithPKCEAndRS256(t *testing.T) {
 	claims, err := prov.ExchangeAndVerify(ctx, "auth-code-123", codeVerifier, nonce)
 	require.NoError(t, err)
 	assert.True(t, receivedVerifierOK)
+	assert.Equal(t, issuerURL, claims.Issuer)
 	assert.Equal(t, "google-1084567890", claims.Subject)
 	assert.Equal(t, "tin@example.com", claims.Email)
 	assert.True(t, claims.EmailVerified)
 	assert.Equal(t, "Tin Tran", claims.DisplayName)
+	assert.False(t, prov.TrustsEmailForAutoLinking(claims), "non-Google custom issuer defaults to false unless opted in")
 
 	// 3. Mismatched nonce in ID Token is rejected!
 	nonceToEmbedInJWT = "tampered-nonce"
 	_, err = prov.ExchangeAndVerify(ctx, "auth-code-123", codeVerifier, nonce)
+	require.ErrorIs(t, err, identity.ErrOIDCExchangeFailed)
+
+	// 4. Empty expectedNonce fails closed.
+	_, err = prov.ExchangeAndVerify(ctx, "auth-code-123", codeVerifier, "")
 	require.ErrorIs(t, err, identity.ErrOIDCExchangeFailed)
 }

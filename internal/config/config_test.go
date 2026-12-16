@@ -16,6 +16,8 @@ func TestLoadFromEnv(t *testing.T) {
 	t.Setenv("CORS_ALLOW_ORIGINS", "https://a.example.com,https://b.example.com")
 	t.Setenv("REQUEST_TIMEOUT", "7s")
 	t.Setenv("JWT_SECRET", "super-secret-production-signing-key-32b")
+	t.Setenv("MAILER_PROVIDER", "resend")
+	t.Setenv("RESEND_API_KEY", "re_test_prod_key")
 	t.Setenv("JWT_ISSUER", "c3-prod")
 	t.Setenv("JWT_TTL", "30m")
 	t.Setenv("DATABASE_URL", "postgres://user:pass@db:5432/app?sslmode=disable")
@@ -53,6 +55,20 @@ func TestLoadRejectsShortJWTSecretInProduction(t *testing.T) {
 	_, err := config.Load()
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "32 bytes")
+}
+
+func TestLoadRejectsLogMailerInProductionByDefault(t *testing.T) {
+	t.Setenv("APP_ENV", "production")
+	t.Setenv("JWT_SECRET", "super-secret-production-signing-key-32b")
+	t.Setenv("MAILER_PROVIDER", "log")
+
+	_, err := config.Load()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "MAILER_PROVIDER")
+
+	t.Setenv("MAILER_ALLOW_LOG_IN_PROD", "true")
+	_, err = config.Load()
+	require.NoError(t, err)
 }
 
 func TestListenAddrHonorsRailwayPort(t *testing.T) {

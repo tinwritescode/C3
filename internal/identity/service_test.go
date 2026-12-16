@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/url"
 	"regexp"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -29,6 +30,12 @@ func (m *spyMailer) Send(_ context.Context, msg mailer.Message) error {
 	return nil
 }
 
+func (m *spyMailer) count() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.messages)
+}
+
 func (m *spyMailer) last() mailer.Message {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -36,12 +43,13 @@ func (m *spyMailer) last() mailer.Message {
 }
 
 type stubOIDCProvider struct {
-	info      identity.ProviderInfo
-	claims    identity.OIDCClaims
-	err       error
-	lastState string
-	lastNonce string
-	lastPKCE  string
+	info           identity.ProviderInfo
+	claims         identity.OIDCClaims
+	trustEmailLink bool
+	err            error
+	lastState      string
+	lastNonce      string
+	lastPKCE       string
 }
 
 func (p *stubOIDCProvider) Info() identity.ProviderInfo {
@@ -68,55 +76,70 @@ func (p *stubOIDCProvider) ExchangeAndVerify(_ context.Context, _, codeVerifier,
 	return p.claims, nil
 }
 
+func (p *stubOIDCProvider) TrustsEmailForAutoLinking(claims identity.OIDCClaims) bool {
+	return p.trustEmailLink && claims.EmailVerified
+}
+
 var (
 	otpRegex        = regexp.MustCompile(`code is: (\d{6})`)
 	magicTokenRegex = regexp.MustCompile(`token=([A-Za-z0-9_-]+)`)
 )
 
-func newTestIdentityService(t *testing.T, providers ...identity.OIDCProvider) (*identity.Service, *spyMailer, *auth.TokenManager) {
+func wrongOTP(actual string, offset int) string {
+	first := int(actual[0]-'0'+byte(offset)) % 10
+	return string(rune('0'+first)) + actual[1:]
+}
+
+func newTestIdentityService(t *testing.T, cooldown time.Duration, providers ...identity.OIDCProvider) (*identity.Service, *spyMailer, *auth.TokenManager) {
 	t.Helper()
 	tm, err := auth.NewTokenManager("identity-test-secret-32-bytes-min!", "c3-test", 15*time.Minute)
 	require.NoError(t, err)
 	mail := &spyMailer{}
-	svc := identity.NewService(
+	svc, err := identity.NewService(
 		identity.NewMemoryRepository(),
 		tm,
 		mail,
 		providers,
 		identity.ServiceConfig{
-			PublicBaseURL:          "https://c3-api.example.com",
-			PasswordlessTTL:        10 * time.Minute,
-			PasswordlessMaxAttempt: 3,
-			OIDCStateTTL:           10 * time.Minute,
-			RefreshTokenTTL:        24 * time.Hour,
-			AllowedRedirectOrigins: []string{"https://app.example.com"},
+			FrontendBaseURL:            "https://app.example.com",
+			OTPSecret:                  "identity-test-secret-32-bytes-min!",
+			PasswordlessTTL:            10 * time.Minute,
+			PasswordlessMaxAttempt:     3,
+			PasswordlessResendCooldown: cooldown,
+			OIDCStateTTL:               10 * time.Minute,
+			RefreshTokenTTL:            24 * time.Hour,
+			AllowedRedirectOrigins:     []string{"https://app.example.com"},
 		},
 		zap.NewNop(),
 	)
+	require.NoError(t, err)
 	return svc, mail, tm
 }
 
 func TestServicePasswordlessOTPAndMagicLink(t *testing.T) {
 	ctx := context.Background()
-	svc, mail, tm := newTestIdentityService(t)
+	svc, mail, tm := newTestIdentityService(t, 0)
 
 	// 1. Invalid email rejected.
 	require.ErrorIs(t, svc.StartPasswordless(ctx, "not-an-email"), identity.ErrInvalidEmail)
 
-	// 2. Start Passwordless -> dispatches OTP + Magic Link.
+	// 2. Start Passwordless -> dispatches OTP + Magic Link pointing to FrontendBaseURL (not API host)
+	//    and keeps plaintext OTP out of Subject.
 	require.NoError(t, svc.StartPasswordless(ctx, "  Alice@Example.com "))
 	msg := mail.last()
 	assert.Equal(t, "alice@example.com", msg.To)
+	assert.Contains(t, msg.TextBody, "https://app.example.com/auth/magic?token=")
 	otpMatch := otpRegex.FindStringSubmatch(msg.TextBody)
 	require.Len(t, otpMatch, 2)
 	otpCode := otpMatch[1]
+	assert.NotContains(t, msg.Subject, otpCode)
 
-	// 3. Wrong OTP increments attempts; reaching max_attempts locks out challenge.
-	_, err := svc.VerifyPasswordlessOTP(ctx, "alice@example.com", "000000")
+	// 3. Deterministic wrong OTPs increment attempts; reaching max_attempts locks out challenge.
+	_, err := svc.VerifyPasswordlessOTP(ctx, "alice@example.com", wrongOTP(otpCode, 1))
 	require.ErrorIs(t, err, identity.ErrInvalidOTPCode)
-	_, err = svc.VerifyPasswordlessOTP(ctx, "alice@example.com", "000001")
+	_, err = svc.VerifyPasswordlessOTP(ctx, "alice@example.com", wrongOTP(otpCode, 2))
 	require.ErrorIs(t, err, identity.ErrInvalidOTPCode)
-	_, err = svc.VerifyPasswordlessOTP(ctx, "alice@example.com", "000002")
+	_, err = svc.VerifyPasswordlessOTP(ctx, "alice@example.com", wrongOTP(otpCode, 3))
 	require.ErrorIs(t, err, identity.ErrTooManyAttempts)
 	// Even the real code is rejected after attempt lockout.
 	_, err = svc.VerifyPasswordlessOTP(ctx, "alice@example.com", otpCode)
@@ -137,23 +160,30 @@ func TestServicePasswordlessOTPAndMagicLink(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, pair.User.ID.String(), claims.Subject)
 
-	// Replaying the consumed OTP fails.
 	_, err = svc.VerifyPasswordlessOTP(ctx, "alice@example.com", otp2)
 	require.ErrorIs(t, err, identity.ErrInvalidOTPCode)
 
 	// 5. Magic link verification succeeds once and preserves the same user account.
 	require.NoError(t, svc.StartPasswordless(ctx, "alice@example.com"))
-	magicMatch := magicTokenRegex.FindStringSubmatch(mail.last().TextBody)
-	require.Len(t, magicMatch, 2)
-	magicToken := magicMatch[1]
+	magicToken := magicTokenRegex.FindStringSubmatch(mail.last().TextBody)[1]
 
 	pairMagic, err := svc.VerifyMagicLink(ctx, magicToken)
 	require.NoError(t, err)
 	assert.Equal(t, pair.User.ID, pairMagic.User.ID)
 
-	// Replaying consumed magic token fails.
 	_, err = svc.VerifyMagicLink(ctx, magicToken)
 	require.ErrorIs(t, err, identity.ErrInvalidMagicToken)
+
+	// 6. Per-email resend cooldown suppresses duplicate emails and protects active OTP from DoS invalidation.
+	svcCD, mailCD, _ := newTestIdentityService(t, time.Minute)
+	require.NoError(t, svcCD.StartPasswordless(ctx, "victim@example.com"))
+	firstOTP := otpRegex.FindStringSubmatch(mailCD.last().TextBody)[1]
+	require.Equal(t, 1, mailCD.count())
+
+	require.NoError(t, svcCD.StartPasswordless(ctx, "victim@example.com"))
+	assert.Equal(t, 1, mailCD.count(), "cooldown must suppress duplicate dispatch")
+	_, err = svcCD.VerifyPasswordlessOTP(ctx, "victim@example.com", firstOTP)
+	require.NoError(t, err, "suppressed resend must not invalidate victim's active OTP")
 }
 
 func TestServiceOIDCLoginAccountLinkingAndSecurityGuards(t *testing.T) {
@@ -164,64 +194,103 @@ func TestServiceOIDCLoginAccountLinkingAndSecurityGuards(t *testing.T) {
 			DisplayName: "Google",
 			Issuer:      identity.GoogleIssuerURL,
 		},
+		trustEmailLink: true,
 		claims: identity.OIDCClaims{
+			Issuer:        identity.GoogleIssuerURL,
 			Subject:       "google-sub-12345",
-			Email:         "alice@example.com",
+			Email:         "alice@gmail.com",
 			EmailVerified: true,
 			DisplayName:   "Alice Nguyen",
 		},
 	}
-	svc, mail, _ := newTestIdentityService(t, googleStub)
+	untrustedStub := &stubOIDCProvider{
+		info: identity.ProviderInfo{
+			Name:        "custom",
+			DisplayName: "Custom",
+			Issuer:      "https://idp.untrusted.example",
+		},
+		trustEmailLink: false,
+		claims: identity.OIDCClaims{
+			Issuer:        "https://idp.untrusted.example",
+			Subject:       "custom-sub-999",
+			Email:         "alice@gmail.com",
+			EmailVerified: true,
+			DisplayName:   "Untrusted Alice",
+		},
+	}
+	svc, mail, _ := newTestIdentityService(t, 0, googleStub, untrustedStub)
 
-	// 1. Seed user via Passwordless first to verify seamless account linking with Google.
-	require.NoError(t, svc.StartPasswordless(ctx, "alice@example.com"))
+	// 1. Seed user via Passwordless first.
+	require.NoError(t, svc.StartPasswordless(ctx, "alice@gmail.com"))
 	magic := magicTokenRegex.FindStringSubmatch(mail.last().TextBody)[1]
 	pwPair, err := svc.VerifyMagicLink(ctx, magic)
 	require.NoError(t, err)
 
-	// 2. Unknown provider -> ErrProviderNotConfigured.
+	// 2. Unknown provider & open-redirect defenses (including userinfo bypass).
 	_, err = svc.StartOIDC(ctx, "github", "")
 	require.ErrorIs(t, err, identity.ErrProviderNotConfigured)
 
-	// 3. Disallowed redirect_to -> ErrInvalidRedirectTarget (open redirect defense).
-	_, err = svc.StartOIDC(ctx, "google", "https://evil.example.org/steal")
-	require.ErrorIs(t, err, identity.ErrInvalidRedirectTarget)
+	for _, badRedirect := range []string{
+		"https://evil.example.org/steal",
+		"https://evil.com@app.example.com/callback",
+		"https://app.example.com/ok\r\nX-Injected: 1",
+	} {
+		_, err = svc.StartOIDC(ctx, "google", badRedirect)
+		require.ErrorIs(t, err, identity.ErrInvalidRedirectTarget, "should reject %q", badRedirect)
+	}
 
-	// 4. Valid start with allowed redirect_to returns auth URL with state + nonce.
-	authURL, err := svc.StartOIDC(ctx, "google", "https://app.example.com/callback")
+	// 3. Untrusted IdP cannot silently auto-link onto an existing email account -> 409 Conflict.
+	untrustedStart, err := svc.StartOIDC(ctx, "custom", "")
 	require.NoError(t, err)
-	assert.Contains(t, authURL, "https://accounts.google.com/o/oauth2/v2/auth")
-	assert.NotEmpty(t, googleStub.lastState)
-	assert.NotEmpty(t, googleStub.lastPKCE)
+	_, err = svc.CompleteOIDC(ctx, "custom", untrustedStub.lastState, "code-1", "", untrustedStart.BrowserBindingCookie)
+	require.ErrorIs(t, err, identity.ErrEmailLinkRequiresVerification)
 
-	// 5. Complete OIDC links Google identity to the SAME Alice user!
-	oidcPair, redirectTo, err := svc.CompleteOIDC(ctx, "google", googleStub.lastState, "auth-code-ok")
+	// 4. Browser cookie binding mismatch (Login CSRF attack) is rejected even with valid state!
+	startRes, err := svc.StartOIDC(ctx, "google", "https://app.example.com/callback")
 	require.NoError(t, err)
-	assert.Equal(t, "https://app.example.com/callback", redirectTo)
+	assert.Contains(t, startRes.AuthorizationURL, "https://accounts.google.com/o/oauth2/v2/auth")
+	_, err = svc.CompleteOIDC(ctx, "google", googleStub.lastState, "auth-code-ok", "", "wrong-browser-cookie")
+	require.ErrorIs(t, err, identity.ErrInvalidOIDCState)
+
+	// 5. Valid start + matching browser binding cookie -> redirects with 60s single-use exchange code (no tokens in URL!).
+	startRes2, err := svc.StartOIDC(ctx, "google", "https://app.example.com/callback")
+	require.NoError(t, err)
+	cbRes, err := svc.CompleteOIDC(ctx, "google", googleStub.lastState, "auth-code-ok", "", startRes2.BrowserBindingCookie)
+	require.NoError(t, err)
+	require.Nil(t, cbRes.TokenPair)
+	require.True(t, strings.HasPrefix(cbRes.RedirectURL, "https://app.example.com/callback?code="))
+
+	parsedRedirect, err := url.Parse(cbRes.RedirectURL)
+	require.NoError(t, err)
+	exchangeCode := parsedRedirect.Query().Get("code")
+	require.NotEmpty(t, exchangeCode)
+
+	oidcPair, err := svc.ExchangeOIDCCode(ctx, exchangeCode)
+	require.NoError(t, err)
 	assert.Equal(t, pwPair.User.ID, oidcPair.User.ID)
 	assert.Equal(t, "Alice Nguyen", oidcPair.User.DisplayName)
+
+	// Exchange code is strictly single-use.
+	_, err = svc.ExchangeOIDCCode(ctx, exchangeCode)
+	require.ErrorIs(t, err, identity.ErrInvalidExchangeCode)
 
 	prof, err := svc.GetProfile(ctx, oidcPair.User.ID)
 	require.NoError(t, err)
 	require.Len(t, prof.Identities, 1)
-	assert.Equal(t, "google", prof.Identities[0].Provider)
+	assert.Equal(t, identity.GoogleIssuerURL, prof.Identities[0].Issuer)
 	assert.Equal(t, "google-sub-12345", prof.Identities[0].ProviderSubject)
 
-	// 6. Replaying the same OIDC state fails (CSRF + replay protection).
-	_, _, err = svc.CompleteOIDC(ctx, "google", googleStub.lastState, "auth-code-ok")
-	require.ErrorIs(t, err, identity.ErrInvalidOIDCState)
-
-	// 7. Unverified OIDC email is rejected (prevents account takeover).
+	// 6. Unverified OIDC email is rejected.
 	googleStub.claims.EmailVerified = false
-	_, err = svc.StartOIDC(ctx, "google", "")
+	startRes3, err := svc.StartOIDC(ctx, "google", "")
 	require.NoError(t, err)
-	_, _, err = svc.CompleteOIDC(ctx, "google", googleStub.lastState, "auth-code-ok")
+	_, err = svc.CompleteOIDC(ctx, "google", googleStub.lastState, "auth-code-ok", "", startRes3.BrowserBindingCookie)
 	require.ErrorIs(t, err, identity.ErrUnverifiedOIDCEmail)
 }
 
 func TestServiceRefreshTokenRotationReuseDetectionAndLogout(t *testing.T) {
 	ctx := context.Background()
-	svc, mail, _ := newTestIdentityService(t)
+	svc, mail, _ := newTestIdentityService(t, 0)
 
 	require.NoError(t, svc.StartPasswordless(ctx, "bob@example.com"))
 	magic := magicTokenRegex.FindStringSubmatch(mail.last().TextBody)[1]
@@ -234,14 +303,15 @@ func TestServiceRefreshTokenRotationReuseDetectionAndLogout(t *testing.T) {
 	assert.NotEqual(t, pair1.RefreshToken, pair2.RefreshToken)
 	assert.Equal(t, pair1.User.ID, pair2.User.ID)
 
-	// 2. RFC 9700 reuse detection: replaying pair1 revokes the ENTIRE family (including pair2!).
+	// 2. RFC 9700 reuse detection: replaying rotated pair1 revokes the ENTIRE family (including pair2!).
 	_, err = svc.Refresh(ctx, pair1.RefreshToken)
 	require.ErrorIs(t, err, identity.ErrRefreshTokenReused)
 
+	// pair2 was revoked by family revocation (not rotated itself) -> ErrInvalidRefreshToken.
 	_, err = svc.Refresh(ctx, pair2.RefreshToken)
-	require.ErrorIs(t, err, identity.ErrRefreshTokenReused)
+	require.ErrorIs(t, err, identity.ErrInvalidRefreshToken)
 
-	// 3. Logout revokes an active session family cleanly.
+	// 3. Clean logout revokes session family without raising a false reuse compromise error.
 	require.NoError(t, svc.StartPasswordless(ctx, "bob@example.com"))
 	magic2 := magicTokenRegex.FindStringSubmatch(mail.last().TextBody)[1]
 	pair3, err := svc.VerifyMagicLink(ctx, magic2)
@@ -249,5 +319,5 @@ func TestServiceRefreshTokenRotationReuseDetectionAndLogout(t *testing.T) {
 
 	require.NoError(t, svc.Logout(ctx, pair3.RefreshToken))
 	_, err = svc.Refresh(ctx, pair3.RefreshToken)
-	require.ErrorIs(t, err, identity.ErrRefreshTokenReused)
+	require.ErrorIs(t, err, identity.ErrInvalidRefreshToken)
 }

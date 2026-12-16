@@ -48,13 +48,21 @@ type Note struct {
 }
 
 type OidcAuthState struct {
-	StateHash    string
-	Provider     string
-	Nonce        string
-	PkceVerifier string
-	RedirectTo   string
-	ExpiresAt    time.Time
-	CreatedAt    time.Time
+	StateHash          string
+	Provider           string
+	BrowserBindingHash string
+	Nonce              string
+	PkceVerifier       string
+	RedirectTo         string
+	ExpiresAt          time.Time
+	CreatedAt          time.Time
+}
+
+type OidcExchangeCode struct {
+	CodeHash  string
+	UserID    pgtype.UUID
+	ExpiresAt time.Time
+	CreatedAt time.Time
 }
 
 type RefreshToken struct {
@@ -82,6 +90,7 @@ type UserIdentity struct {
 	ID              pgtype.UUID
 	UserID          pgtype.UUID
 	Provider        string
+	Issuer          string
 	ProviderSubject string
 	Email           string
 	CreatedAt       time.Time

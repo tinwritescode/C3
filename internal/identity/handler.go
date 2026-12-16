@@ -14,25 +14,30 @@ import (
 	"github.com/tinwritescode/C3/internal/platform/httpserver"
 )
 
+const oidcBindingCookieName = "c3_oidc_bind"
+
 // Handler is the thin Huma v2 transport adapter for Passwordless, OIDC, and
 // Refresh Token rotation endpoints.
 type Handler struct {
-	service *Service
-	log     *zap.Logger
+	service       *Service
+	secureCookies bool
+	log           *zap.Logger
 }
 
 // NewHandler wires the HTTP transport adapter to identity.Service.
-func NewHandler(service *Service, log *zap.Logger) *Handler {
+// Set secureCookies=true when serving over HTTPS (e.g. production).
+func NewHandler(service *Service, secureCookies bool, log *zap.Logger) *Handler {
 	if log == nil {
 		log = zap.NewNop()
 	}
 	return &Handler{
-		service: service,
-		log:     log,
+		service:       service,
+		secureCookies: secureCookies,
+		log:           log,
 	}
 }
 
-// RegisterPublicRoutes mounts unauthenticated Passwordless, OIDC, Refresh, and Logout endpoints.
+// RegisterPublicRoutes mounts unauthenticated Passwordless, OIDC, Exchange, Refresh, and Logout endpoints.
 func (h *Handler) RegisterPublicRoutes(api huma.API) {
 	group := huma.NewGroup(api, "/api/v1/auth")
 
@@ -41,7 +46,7 @@ func (h *Handler) RegisterPublicRoutes(api huma.API) {
 		Method:        http.MethodPost,
 		Path:          "/passwordless/start",
 		Summary:       "Start Passwordless sign-in (Email OTP + Magic Link)",
-		Description:   "Generates a single-use 6-digit OTP and Magic Link token, stores only SHA-256 hashes, and dispatches them via the configured Mailer seam. Always returns 202 Accepted for valid email syntax (anti-enumeration).",
+		Description:   "Generates a single-use 6-digit OTP and Magic Link token, stores only keyed HMAC/SHA-256 hashes, enforces a per-email resend cooldown, and dispatches them via the configured Mailer seam. Returns 202 Accepted for valid email syntax (anti-enumeration; returns 500 if the mail provider itself fails).",
 		Tags:          []string{"Auth"},
 		DefaultStatus: http.StatusAccepted,
 	}, h.startPasswordless)
@@ -51,7 +56,7 @@ func (h *Handler) RegisterPublicRoutes(api huma.API) {
 		Method:      http.MethodPost,
 		Path:        "/passwordless/verify",
 		Summary:     "Verify Passwordless Email OTP or Magic Link token",
-		Description: "Provide either `{email, code}` (6-digit OTP) or `{token}` (Magic Link token via POST so email security scanners cannot prefetch-consume the link). Returns a short-lived JWT and rotating refresh token.",
+		Description: "Provide either `{email, code}` (6-digit OTP) or `{token}` (Magic Link token via POST so email security scanners cannot prefetch-consume the link). Returns a short-lived JWT and rotating refresh token with `Cache-Control: no-store`.",
 		Tags:        []string{"Auth"},
 	}, h.verifyPasswordless)
 
@@ -69,7 +74,7 @@ func (h *Handler) RegisterPublicRoutes(api huma.API) {
 		Method:        http.MethodGet,
 		Path:          "/oidc/{provider}/start",
 		Summary:       "Start OIDC Authorization Code + PKCE (S256) flow",
-		Description:   "Creates a single-use server-side state, nonce, and PKCE S256 verifier, then redirects (302 Found) to the OIDC provider's authorization endpoint. Pass `?redirect=false` to inspect the authorization URL as JSON.",
+		Description:   "Creates a single-use server-side state, browser-binding HttpOnly cookie (RFC 9700 Login CSRF defense), nonce, and PKCE S256 verifier, then redirects (302 Found) to the OIDC provider's authorization endpoint. Pass `?redirect=false` to inspect the authorization URL as JSON.",
 		Tags:          []string{"Auth"},
 		DefaultStatus: http.StatusFound,
 	}, h.startOIDC)
@@ -78,10 +83,19 @@ func (h *Handler) RegisterPublicRoutes(api huma.API) {
 		OperationID: "oidc-callback",
 		Method:      http.MethodGet,
 		Path:        "/oidc/{provider}/callback",
-		Summary:     "Complete OIDC callback and exchange code for C3 tokens",
-		Description: "Consumes the single-use state, exchanges the authorization code with the PKCE verifier, cryptographically verifies the signed OIDC ID Token and nonce, links or creates the user, and returns a C3 TokenPair.",
+		Summary:     "Complete OIDC callback and return tokens or redirect with a 60s single-use exchange code",
+		Description: "Verifies the browser-binding cookie, consumes the single-use state, exchanges the authorization code with the PKCE verifier, verifies the signed OIDC ID Token and nonce, and either redirects (302 Found) to `redirect_to?code=<exchange_code>` for SPAs or returns a JSON TokenPair directly when `redirect_to` was omitted.",
 		Tags:        []string{"Auth"},
 	}, h.oidcCallback)
+
+	huma.Register(group, huma.Operation{
+		OperationID: "oidc-exchange",
+		Method:      http.MethodPost,
+		Path:        "/oidc/exchange",
+		Summary:     "Exchange a 60s single-use OIDC handoff code for C3 tokens",
+		Description: "SPAs redirected from `/api/v1/auth/oidc/{provider}/callback?code=...` submit the single-use exchange code here over POST so access and refresh tokens never appear in browser URLs or history.",
+		Tags:        []string{"Auth"},
+	}, h.exchangeOIDCCode)
 
 	huma.Register(group, huma.Operation{
 		OperationID: "auth-refresh",
@@ -136,7 +150,9 @@ type verifyPasswordlessInput struct {
 }
 
 type tokenPairOutput struct {
-	Body TokenPair
+	CacheControl string `header:"Cache-Control" example:"no-store" doc:"RFC 6749 §5.1 cache protection"`
+	Pragma       string `header:"Pragma" example:"no-cache" doc:"RFC 6749 §5.1 legacy proxy cache protection"`
+	Body         TokenPair
 }
 
 type listProvidersOutput struct {
@@ -148,22 +164,42 @@ type listProvidersOutput struct {
 type startOIDCInput struct {
 	Provider   string `path:"provider" example:"google" doc:"OIDC provider name (e.g. google)"`
 	Redirect   bool   `query:"redirect" default:"true" doc:"When true (default), responds with 302 Found Location redirect; when false, returns JSON with authorization_url"`
-	RedirectTo string `query:"redirect_to" maxLength:"512" doc:"Optional post-login SPA redirect URL (must match OIDC_ALLOWED_REDIRECT_ORIGINS)"`
+	RedirectTo string `query:"redirect_to" maxLength:"512" doc:"Optional post-login SPA redirect URL (must match OIDC_ALLOWED_REDIRECT_ORIGINS); callback appends a 60s single-use ?code=..."`
 }
 
 type startOIDCOutput struct {
-	Status   int
-	Location string `header:"Location" doc:"OIDC authorization endpoint URL (populated when redirect=true)"`
-	Body     struct {
+	Status       int
+	Location     string `header:"Location" doc:"OIDC authorization endpoint URL (populated when redirect=true)"`
+	CacheControl string `header:"Cache-Control" example:"no-store"`
+	Pragma       string `header:"Pragma" example:"no-cache"`
+	SetCookie    string `header:"Set-Cookie" doc:"Short-lived HttpOnly browser-binding cookie (RFC 9700 Login CSRF protection)"`
+	Body         struct {
 		Provider         string `json:"provider" example:"google" doc:"Selected OIDC provider name"`
 		AuthorizationURL string `json:"authorization_url" doc:"OIDC Core 1.0 + PKCE S256 authorization URL"`
 	}
 }
 
 type oidcCallbackInput struct {
-	Provider string `path:"provider" example:"google" doc:"OIDC provider name"`
-	State    string `query:"state" required:"true" doc:"Single-use CSRF state returned by the OIDC provider"`
-	Code     string `query:"code" required:"true" doc:"Authorization code returned by the OIDC provider"`
+	Provider      string `path:"provider" example:"google" doc:"OIDC provider name"`
+	State         string `query:"state" required:"true" doc:"Single-use CSRF state returned by the OIDC provider"`
+	Code          string `query:"code" doc:"Authorization code returned by the OIDC provider"`
+	Error         string `query:"error" doc:"Optional OAuth 2.0 error code returned when the user denies consent"`
+	BindingCookie string `cookie:"c3_oidc_bind" doc:"HttpOnly browser-binding cookie set by /oidc/{provider}/start"`
+}
+
+type oidcCallbackOutput struct {
+	Status       int
+	Location     string `header:"Location" doc:"SPA redirect URL carrying a 60s single-use ?code=... (when redirect_to was requested)"`
+	CacheControl string `header:"Cache-Control" example:"no-store"`
+	Pragma       string `header:"Pragma" example:"no-cache"`
+	SetCookie    string `header:"Set-Cookie" doc:"Clears the single-use browser-binding cookie"`
+	Body         *TokenPair
+}
+
+type exchangeOIDCInput struct {
+	Body struct {
+		Code string `json:"code" minLength:"16" maxLength:"256" required:"true" doc:"60-second single-use exchange code received on SPA redirect"`
+	}
 }
 
 type refreshInput struct {
@@ -214,7 +250,7 @@ func (h *Handler) verifyPasswordless(ctx context.Context, input *verifyPasswordl
 	if err != nil {
 		return nil, h.mapDomainError(err)
 	}
-	return &tokenPairOutput{Body: pair}, nil
+	return newTokenPairOutput(pair), nil
 }
 
 func (h *Handler) listProviders(_ context.Context, _ *struct{}) (*listProvidersOutput, error) {
@@ -224,29 +260,73 @@ func (h *Handler) listProviders(_ context.Context, _ *struct{}) (*listProvidersO
 }
 
 func (h *Handler) startOIDC(ctx context.Context, input *startOIDCInput) (*startOIDCOutput, error) {
-	authURL, err := h.service.StartOIDC(ctx, input.Provider, input.RedirectTo)
+	res, err := h.service.StartOIDC(ctx, input.Provider, input.RedirectTo)
 	if err != nil {
 		return nil, h.mapDomainError(err)
 	}
 
+	cookie := &http.Cookie{
+		Name:     oidcBindingCookieName,
+		Value:    res.BrowserBindingCookie,
+		Path:     "/api/v1/auth/oidc",
+		MaxAge:   int(h.service.cfg.OIDCStateTTL.Seconds()),
+		HttpOnly: true,
+		Secure:   h.secureCookies,
+		SameSite: http.SameSiteLaxMode,
+	}
+
 	resp := &startOIDCOutput{
-		Status: http.StatusOK,
+		Status:       http.StatusOK,
+		CacheControl: "no-store",
+		Pragma:       "no-cache",
+		SetCookie:    cookie.String(),
 	}
 	resp.Body.Provider = strings.ToLower(strings.TrimSpace(input.Provider))
-	resp.Body.AuthorizationURL = authURL
+	resp.Body.AuthorizationURL = res.AuthorizationURL
 	if input.Redirect {
 		resp.Status = http.StatusFound
-		resp.Location = authURL
+		resp.Location = res.AuthorizationURL
 	}
 	return resp, nil
 }
 
-func (h *Handler) oidcCallback(ctx context.Context, input *oidcCallbackInput) (*tokenPairOutput, error) {
-	pair, _, err := h.service.CompleteOIDC(ctx, input.Provider, input.State, input.Code)
+func (h *Handler) oidcCallback(ctx context.Context, input *oidcCallbackInput) (*oidcCallbackOutput, error) {
+	res, err := h.service.CompleteOIDC(ctx, input.Provider, input.State, input.Code, input.Error, input.BindingCookie)
 	if err != nil {
 		return nil, h.mapDomainError(err)
 	}
-	return &tokenPairOutput{Body: pair}, nil
+
+	clearCookie := &http.Cookie{
+		Name:     oidcBindingCookieName,
+		Value:    "",
+		Path:     "/api/v1/auth/oidc",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   h.secureCookies,
+		SameSite: http.SameSiteLaxMode,
+	}
+
+	out := &oidcCallbackOutput{
+		Status:       http.StatusOK,
+		CacheControl: "no-store",
+		Pragma:       "no-cache",
+		SetCookie:    clearCookie.String(),
+		Body:         res.TokenPair,
+	}
+	if res.RedirectURL != "" {
+		out.Status = http.StatusFound
+		out.Location = res.RedirectURL
+		out.Body = nil
+	}
+	return out, nil
+}
+
+func (h *Handler) exchangeOIDCCode(ctx context.Context, input *exchangeOIDCInput) (*tokenPairOutput, error) {
+	pair, err := h.service.ExchangeOIDCCode(ctx, input.Body.Code)
+	if err != nil {
+		return nil, h.mapDomainError(err)
+	}
+	return newTokenPairOutput(pair), nil
 }
 
 func (h *Handler) refresh(ctx context.Context, input *refreshInput) (*tokenPairOutput, error) {
@@ -254,7 +334,7 @@ func (h *Handler) refresh(ctx context.Context, input *refreshInput) (*tokenPairO
 	if err != nil {
 		return nil, h.mapDomainError(err)
 	}
-	return &tokenPairOutput{Body: pair}, nil
+	return newTokenPairOutput(pair), nil
 }
 
 func (h *Handler) logout(ctx context.Context, input *logoutInput) (*struct{}, error) {
@@ -280,12 +360,20 @@ func (h *Handler) profile(ctx context.Context, _ *struct{}) (*profileOutput, err
 	return &profileOutput{Body: prof}, nil
 }
 
+func newTokenPairOutput(pair TokenPair) *tokenPairOutput {
+	return &tokenPairOutput{
+		CacheControl: "no-store",
+		Pragma:       "no-cache",
+		Body:         pair,
+	}
+}
+
 func (h *Handler) mapDomainError(err error) error {
 	switch {
-	case errors.Is(err, ErrUserNotFound):
+	case errors.Is(err, ErrUserNotFound), errors.Is(err, ErrProviderNotConfigured):
 		return huma.Error404NotFound(err.Error())
-	case errors.Is(err, ErrProviderNotConfigured):
-		return huma.Error404NotFound(err.Error())
+	case errors.Is(err, ErrEmailLinkRequiresVerification):
+		return huma.Error409Conflict(err.Error())
 	case errors.Is(err, ErrInvalidEmail), errors.Is(err, ErrInvalidRedirectTarget):
 		return huma.Error422UnprocessableEntity(err.Error())
 	case errors.Is(err, ErrTooManyAttempts):
@@ -295,6 +383,8 @@ func (h *Handler) mapDomainError(err error) error {
 		errors.Is(err, ErrInvalidOIDCState),
 		errors.Is(err, ErrUnverifiedOIDCEmail),
 		errors.Is(err, ErrOIDCExchangeFailed),
+		errors.Is(err, ErrOIDCAccessDenied),
+		errors.Is(err, ErrInvalidExchangeCode),
 		errors.Is(err, ErrInvalidRefreshToken),
 		errors.Is(err, ErrRefreshTokenReused):
 		return huma.Error401Unauthorized(err.Error())

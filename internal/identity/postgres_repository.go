@@ -17,7 +17,8 @@ import (
 var _ Repository = (*PostgresRepository)(nil)
 
 // PostgresRepository implements Repository using sqlc-generated identitysql.Queries
-// and pgx/v5 transactions for atomic refresh-token rotation and family revocation.
+// and pgx/v5 transactions with advisory locks for race-free OTP verification,
+// OIDC account linking, and RFC 9700 refresh-token family serialization.
 type PostgresRepository struct {
 	pool    *pgxpool.Pool
 	queries *identitysql.Queries
@@ -43,7 +44,7 @@ func (r *PostgresRepository) UpsertUserByEmail(ctx context.Context, u User) (Use
 		UpdatedAt:       u.UpdatedAt,
 	})
 	if err != nil {
-		return User{}, fmt.Errorf("upsert user %s: %w", u.Email, err)
+		return User{}, fmt.Errorf("upsert user: %w", err)
 	}
 	return toDomainUser(row), nil
 }
@@ -60,35 +61,89 @@ func (r *PostgresRepository) GetUserByID(ctx context.Context, id uuid.UUID) (Use
 	return toDomainUser(row), nil
 }
 
-// GetUserByOIDCIdentity resolves the owning User for a linked (provider, subject) pair.
-func (r *PostgresRepository) GetUserByOIDCIdentity(ctx context.Context, provider, subject string) (User, error) {
-	ident, err := r.queries.GetUserIdentityByProviderSubject(ctx, identitysql.GetUserIdentityByProviderSubjectParams{
-		Provider:        provider,
-		ProviderSubject: subject,
+// ResolveOrCreateOIDCUser atomically resolves an existing (issuer, subject) identity
+// or creates/links the user by email according to the issuer trust policy.
+func (r *PostgresRepository) ResolveOrCreateOIDCUser(ctx context.Context, candidate User, ident UserIdentity, allowAutoLinkByEmail bool) (User, error) {
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return User{}, fmt.Errorf("begin oidc user tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	qtx := r.queries.WithTx(tx)
+	if err := qtx.AcquireAdvisoryXactLock(ctx, "oidc-email:"+candidate.Email); err != nil {
+		return User{}, fmt.Errorf("lock oidc email: %w", err)
+	}
+
+	// 1. Prefer existing immutable (issuer, sub) link per OIDC Core §5.7.
+	existingUser, err := qtx.GetUserByIssuerSubject(ctx, identitysql.GetUserByIssuerSubjectParams{
+		Issuer:          ident.Issuer,
+		ProviderSubject: ident.ProviderSubject,
+	})
+	if err == nil {
+		if _, linkErr := qtx.LinkUserIdentity(ctx, identitysql.LinkUserIdentityParams{
+			ID:              ident.ID,
+			UserID:          existingUser.ID,
+			Provider:        ident.Provider,
+			Issuer:          ident.Issuer,
+			ProviderSubject: ident.ProviderSubject,
+			Email:           ident.Email,
+			CreatedAt:       ident.CreatedAt,
+		}); linkErr != nil {
+			return User{}, fmt.Errorf("refresh oidc identity link: %w", linkErr)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return User{}, fmt.Errorf("commit oidc existing user tx: %w", err)
+		}
+		return toDomainUser(existingUser), nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return User{}, fmt.Errorf("lookup oidc identity: %w", err)
+	}
+
+	// 2. Enforce issuer email-linking trust policy before auto-linking onto an existing email account.
+	emailExists, err := qtx.UserExistsByEmail(ctx, candidate.Email)
+	if err != nil {
+		return User{}, fmt.Errorf("check existing email: %w", err)
+	}
+	if emailExists && !allowAutoLinkByEmail {
+		return User{}, ErrEmailLinkRequiresVerification
+	}
+
+	// 3. Upsert user and link (issuer, sub) atomically inside the same transaction.
+	userRow, err := qtx.UpsertUserByEmail(ctx, identitysql.UpsertUserByEmailParams{
+		ID:              candidate.ID,
+		Email:           candidate.Email,
+		DisplayName:     candidate.DisplayName,
+		Role:            candidate.Role,
+		EmailVerifiedAt: toPGTime(candidate.EmailVerifiedAt),
+		CreatedAt:       candidate.CreatedAt,
+		UpdatedAt:       candidate.UpdatedAt,
 	})
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return User{}, ErrUserNotFound
-		}
-		return User{}, fmt.Errorf("select identity %s/%s: %w", provider, subject, err)
+		return User{}, fmt.Errorf("upsert oidc user: %w", err)
 	}
-	return r.GetUserByID(ctx, ident.UserID)
-}
 
-// LinkUserIdentity associates an external OIDC identity with a User.
-func (r *PostgresRepository) LinkUserIdentity(ctx context.Context, ident UserIdentity) (UserIdentity, error) {
-	row, err := r.queries.LinkUserIdentity(ctx, identitysql.LinkUserIdentityParams{
+	linked, err := qtx.LinkUserIdentity(ctx, identitysql.LinkUserIdentityParams{
 		ID:              ident.ID,
-		UserID:          ident.UserID,
+		UserID:          userRow.ID,
 		Provider:        ident.Provider,
+		Issuer:          ident.Issuer,
 		ProviderSubject: ident.ProviderSubject,
 		Email:           ident.Email,
 		CreatedAt:       ident.CreatedAt,
 	})
 	if err != nil {
-		return UserIdentity{}, fmt.Errorf("link identity %s: %w", ident.Provider, err)
+		return User{}, fmt.Errorf("link oidc identity: %w", err)
 	}
-	return toDomainIdentity(row), nil
+	if linked.UserID != userRow.ID {
+		return User{}, fmt.Errorf("oidc identity %s already linked to a different user", ident.Issuer)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return User{}, fmt.Errorf("commit oidc link tx: %w", err)
+	}
+	return toDomainUser(userRow), nil
 }
 
 // ListUserIdentities lists all OIDC identities linked to userID.
@@ -104,8 +159,9 @@ func (r *PostgresRepository) ListUserIdentities(ctx context.Context, userID uuid
 	return out, nil
 }
 
-// CreateAuthChallenge invalidates prior unconsumed challenges for ch.Email and stores ch in one transaction.
-func (r *PostgresRepository) CreateAuthChallenge(ctx context.Context, ch AuthChallenge) error {
+// CreateAuthChallenge serializes per email, enforces resend cooldown without
+// invalidating an active recent code, invalidates older challenges, and inserts ch.
+func (r *PostgresRepository) CreateAuthChallenge(ctx context.Context, ch AuthChallenge, resendCooldown time.Duration) error {
 	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return fmt.Errorf("begin auth challenge tx: %w", err)
@@ -113,6 +169,21 @@ func (r *PostgresRepository) CreateAuthChallenge(ctx context.Context, ch AuthCha
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	qtx := r.queries.WithTx(tx)
+	if err := qtx.AcquireAdvisoryXactLock(ctx, "pw-email:"+ch.Email); err != nil {
+		return fmt.Errorf("lock passwordless email: %w", err)
+	}
+
+	if resendCooldown > 0 {
+		existing, err := qtx.GetLatestActiveChallengeByEmailForUpdate(ctx, ch.Email)
+		if err == nil {
+			if existing.ExpiresAt.After(ch.CreatedAt) && ch.CreatedAt.Sub(existing.CreatedAt) < resendCooldown {
+				return ErrResendCooldown
+			}
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("check active challenge cooldown: %w", err)
+		}
+	}
+
 	if err := qtx.InvalidateActiveChallengesByEmail(ctx, identitysql.InvalidateActiveChallengesByEmailParams{
 		Email:      ch.Email,
 		ConsumedAt: pgtype.Timestamptz{Time: ch.CreatedAt, Valid: true},
@@ -136,40 +207,62 @@ func (r *PostgresRepository) CreateAuthChallenge(ctx context.Context, ch AuthCha
 	return nil
 }
 
-// GetLatestActiveChallengeByEmail returns the most recent unconsumed challenge for email.
-func (r *PostgresRepository) GetLatestActiveChallengeByEmail(ctx context.Context, email string) (AuthChallenge, error) {
-	row, err := r.queries.GetLatestActiveChallengeByEmail(ctx, email)
+// VerifyAndConsumeOTP locks the active challenge row FOR UPDATE, verifies expiry,
+// attempt cap, and digest, and either increments attempts or marks consumed in ONE tx.
+func (r *PostgresRepository) VerifyAndConsumeOTP(ctx context.Context, email string, checkDigest func(ch AuthChallenge) bool, now time.Time) (AuthChallenge, error) {
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return AuthChallenge{}, fmt.Errorf("begin otp verify tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	qtx := r.queries.WithTx(tx)
+	row, err := qtx.GetLatestActiveChallengeByEmailForUpdate(ctx, email)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return AuthChallenge{}, ErrInvalidOTPCode
 		}
-		return AuthChallenge{}, fmt.Errorf("select latest auth challenge: %w", err)
+		return AuthChallenge{}, fmt.Errorf("lock latest auth challenge: %w", err)
 	}
-	return toDomainChallenge(row), nil
-}
 
-// IncrementChallengeAttempts increments failed OTP attempts on an active challenge.
-func (r *PostgresRepository) IncrementChallengeAttempts(ctx context.Context, id uuid.UUID) (int32, int32, error) {
-	res, err := r.queries.IncrementChallengeAttempts(ctx, id)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return 0, 0, ErrInvalidOTPCode
+	ch := toDomainChallenge(row)
+	if !ch.ExpiresAt.After(now) {
+		return AuthChallenge{}, ErrInvalidOTPCode
+	}
+	if ch.Attempts >= ch.MaxAttempts {
+		return AuthChallenge{}, ErrTooManyAttempts
+	}
+
+	if !checkDigest(ch) {
+		res, incErr := qtx.IncrementChallengeAttempts(ctx, ch.ID)
+		if incErr != nil {
+			return AuthChallenge{}, fmt.Errorf("increment challenge attempts: %w", incErr)
 		}
-		return 0, 0, fmt.Errorf("increment challenge attempts: %w", err)
+		if err := tx.Commit(ctx); err != nil {
+			return AuthChallenge{}, fmt.Errorf("commit otp attempt increment: %w", err)
+		}
+		if res.Attempts >= res.MaxAttempts {
+			return AuthChallenge{}, ErrTooManyAttempts
+		}
+		return AuthChallenge{}, ErrInvalidOTPCode
 	}
-	return res.Attempts, res.MaxAttempts, nil
-}
 
-// ConsumeAuthChallenge atomically marks an unexpired, unexhausted challenge consumed.
-func (r *PostgresRepository) ConsumeAuthChallenge(ctx context.Context, id uuid.UUID, now time.Time) (bool, error) {
-	affected, err := r.queries.ConsumeAuthChallenge(ctx, identitysql.ConsumeAuthChallengeParams{
-		ID:         id,
+	affected, err := qtx.ConsumeAuthChallenge(ctx, identitysql.ConsumeAuthChallengeParams{
+		ID:         ch.ID,
 		ConsumedAt: pgtype.Timestamptz{Time: now, Valid: true},
 	})
 	if err != nil {
-		return false, fmt.Errorf("consume auth challenge: %w", err)
+		return AuthChallenge{}, fmt.Errorf("consume auth challenge: %w", err)
 	}
-	return affected == 1, nil
+	if affected != 1 {
+		return AuthChallenge{}, ErrInvalidOTPCode
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return AuthChallenge{}, fmt.Errorf("commit otp consumption: %w", err)
+	}
+	t := now
+	ch.ConsumedAt = &t
+	return ch, nil
 }
 
 // ConsumeAuthChallengeByMagicHash atomically consumes a challenge matching magicHash.
@@ -187,28 +280,29 @@ func (r *PostgresRepository) ConsumeAuthChallengeByMagicHash(ctx context.Context
 	return toDomainChallenge(row), nil
 }
 
-// SaveOIDCState persists a server-side CSRF state, nonce, and PKCE verifier.
+// SaveOIDCState persists a server-side CSRF state, browser binding hash, nonce, and PKCE verifier.
 func (r *PostgresRepository) SaveOIDCState(ctx context.Context, state OIDCState) error {
 	if err := r.queries.InsertOIDCState(ctx, identitysql.InsertOIDCStateParams{
-		StateHash:    state.StateHash,
-		Provider:     state.Provider,
-		Nonce:        state.Nonce,
-		PkceVerifier: state.PKCEVerifier,
-		RedirectTo:   state.RedirectTo,
-		ExpiresAt:    state.ExpiresAt,
-		CreatedAt:    state.CreatedAt,
+		StateHash:          state.StateHash,
+		Provider:           state.Provider,
+		BrowserBindingHash: state.BrowserBindingHash,
+		Nonce:              state.Nonce,
+		PkceVerifier:       state.PKCEVerifier,
+		RedirectTo:         state.RedirectTo,
+		ExpiresAt:          state.ExpiresAt,
+		CreatedAt:          state.CreatedAt,
 	}); err != nil {
 		return fmt.Errorf("insert oidc state: %w", err)
 	}
 	return nil
 }
 
-// ConsumeOIDCState atomically retrieves and deletes a matching unexpired OIDC state.
+// ConsumeOIDCState atomically deletes a matching state row (cleaning up expired rows too)
+// and rejects expired states.
 func (r *PostgresRepository) ConsumeOIDCState(ctx context.Context, stateHash, provider string, now time.Time) (OIDCState, error) {
 	row, err := r.queries.ConsumeOIDCState(ctx, identitysql.ConsumeOIDCStateParams{
 		StateHash: stateHash,
 		Provider:  provider,
-		ExpiresAt: now,
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -216,15 +310,66 @@ func (r *PostgresRepository) ConsumeOIDCState(ctx context.Context, stateHash, pr
 		}
 		return OIDCState{}, fmt.Errorf("consume oidc state: %w", err)
 	}
+	if !row.ExpiresAt.After(now) {
+		return OIDCState{}, ErrInvalidOIDCState
+	}
 	return OIDCState{
-		StateHash:    row.StateHash,
-		Provider:     row.Provider,
-		Nonce:        row.Nonce,
-		PKCEVerifier: row.PkceVerifier,
-		RedirectTo:   row.RedirectTo,
-		ExpiresAt:    row.ExpiresAt,
-		CreatedAt:    row.CreatedAt,
+		StateHash:          row.StateHash,
+		Provider:           row.Provider,
+		BrowserBindingHash: row.BrowserBindingHash,
+		Nonce:              row.Nonce,
+		PKCEVerifier:       row.PkceVerifier,
+		RedirectTo:         row.RedirectTo,
+		ExpiresAt:          row.ExpiresAt,
+		CreatedAt:          row.CreatedAt,
 	}, nil
+}
+
+// SaveOIDCExchangeCode stores a 60s single-use SPA handoff code.
+func (r *PostgresRepository) SaveOIDCExchangeCode(ctx context.Context, code OIDCExchangeCode) error {
+	if err := r.queries.InsertOIDCExchangeCode(ctx, identitysql.InsertOIDCExchangeCodeParams{
+		CodeHash:  code.CodeHash,
+		UserID:    code.UserID,
+		ExpiresAt: code.ExpiresAt,
+		CreatedAt: code.CreatedAt,
+	}); err != nil {
+		return fmt.Errorf("insert oidc exchange code: %w", err)
+	}
+	return nil
+}
+
+// ConsumeOIDCExchangeCode atomically consumes a single-use handoff code and returns the owning user.
+func (r *PostgresRepository) ConsumeOIDCExchangeCode(ctx context.Context, codeHash string, now time.Time) (User, error) {
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return User{}, fmt.Errorf("begin exchange code tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	qtx := r.queries.WithTx(tx)
+	row, err := qtx.ConsumeOIDCExchangeCode(ctx, codeHash)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return User{}, ErrInvalidExchangeCode
+		}
+		return User{}, fmt.Errorf("consume oidc exchange code: %w", err)
+	}
+	if !row.ExpiresAt.After(now) {
+		// Commit deletion of the expired code before returning invalid.
+		_ = tx.Commit(ctx)
+		return User{}, ErrInvalidExchangeCode
+	}
+	userRow, err := qtx.GetUserByID(ctx, row.UserID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return User{}, ErrInvalidExchangeCode
+		}
+		return User{}, fmt.Errorf("load exchange code user: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return User{}, fmt.Errorf("commit exchange code tx: %w", err)
+	}
+	return toDomainUser(userRow), nil
 }
 
 // CreateRefreshToken inserts a new hashed refresh token.
@@ -242,7 +387,9 @@ func (r *PostgresRepository) CreateRefreshToken(ctx context.Context, tok Refresh
 	return nil
 }
 
-// RotateRefreshToken atomically rotates a valid token or revokes its entire family on reuse.
+// RotateRefreshToken serializes all mutations for a token family via a transaction-scoped
+// PostgreSQL advisory lock on family_id so concurrent rotations and revocations never race
+// under READ COMMITTED.
 func (r *PostgresRepository) RotateRefreshToken(ctx context.Context, oldTokenHash string, nextTok RefreshToken, now time.Time) (User, RefreshToken, error) {
 	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
@@ -251,6 +398,20 @@ func (r *PostgresRepository) RotateRefreshToken(ctx context.Context, oldTokenHas
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	qtx := r.queries.WithTx(tx)
+	familyID, err := qtx.GetRefreshTokenFamilyByHash(ctx, oldTokenHash)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return User{}, RefreshToken{}, ErrInvalidRefreshToken
+		}
+		return User{}, RefreshToken{}, fmt.Errorf("lookup refresh token family: %w", err)
+	}
+
+	// Acquire family-level lock BEFORE reading mutable state so concurrent T2->T3 rotations
+	// and T1 reuse/logout revocations are strictly serialized.
+	if err := qtx.AcquireAdvisoryXactLock(ctx, "rt-family:"+familyID.String()); err != nil {
+		return User{}, RefreshToken{}, fmt.Errorf("lock refresh family: %w", err)
+	}
+
 	existing, err := qtx.GetRefreshTokenByHashForUpdate(ctx, oldTokenHash)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -259,9 +420,8 @@ func (r *PostgresRepository) RotateRefreshToken(ctx context.Context, oldTokenHas
 		return User{}, RefreshToken{}, fmt.Errorf("lock refresh token: %w", err)
 	}
 
-	// RFC 9700 reuse detection: presenting a previously rotated or revoked token
-	// revokes the entire session family and commits the revocation before returning.
-	if existing.RevokedAt.Valid || existing.ReplacedByID.Valid {
+	// RFC 9700 reuse detection: presenting an already-ROTATED token revokes the entire family.
+	if existing.ReplacedByID.Valid {
 		if err := qtx.RevokeRefreshTokenFamily(ctx, identitysql.RevokeRefreshTokenFamilyParams{
 			FamilyID:  existing.FamilyID,
 			RevokedAt: pgtype.Timestamptz{Time: now, Valid: true},
@@ -274,7 +434,8 @@ func (r *PostgresRepository) RotateRefreshToken(ctx context.Context, oldTokenHas
 		return User{}, RefreshToken{}, ErrRefreshTokenReused
 	}
 
-	if !existing.ExpiresAt.After(now) {
+	// Normally logged-out or expired token -> invalid without raising a reuse compromise alert.
+	if existing.RevokedAt.Valid || !existing.ExpiresAt.After(now) {
 		return User{}, RefreshToken{}, ErrInvalidRefreshToken
 	}
 
@@ -314,7 +475,7 @@ func (r *PostgresRepository) RotateRefreshToken(ctx context.Context, oldTokenHas
 	return toDomainUser(userRow), nextTok, nil
 }
 
-// RevokeRefreshTokenFamilyByHash revokes every token in the session family owning tokenHash.
+// RevokeRefreshTokenFamilyByHash serializes on family_id and revokes every token in the session family.
 func (r *PostgresRepository) RevokeRefreshTokenFamilyByHash(ctx context.Context, tokenHash string, now time.Time) error {
 	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
@@ -323,7 +484,7 @@ func (r *PostgresRepository) RevokeRefreshTokenFamilyByHash(ctx context.Context,
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	qtx := r.queries.WithTx(tx)
-	existing, err := qtx.GetRefreshTokenByHashForUpdate(ctx, tokenHash)
+	familyID, err := qtx.GetRefreshTokenFamilyByHash(ctx, tokenHash)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
@@ -331,8 +492,12 @@ func (r *PostgresRepository) RevokeRefreshTokenFamilyByHash(ctx context.Context,
 		return fmt.Errorf("lookup refresh token for logout: %w", err)
 	}
 
+	if err := qtx.AcquireAdvisoryXactLock(ctx, "rt-family:"+familyID.String()); err != nil {
+		return fmt.Errorf("lock refresh family for logout: %w", err)
+	}
+
 	if err := qtx.RevokeRefreshTokenFamily(ctx, identitysql.RevokeRefreshTokenFamilyParams{
-		FamilyID:  existing.FamilyID,
+		FamilyID:  familyID,
 		RevokedAt: pgtype.Timestamptz{Time: now, Valid: true},
 	}); err != nil {
 		return fmt.Errorf("revoke refresh token family: %w", err)
@@ -375,6 +540,7 @@ func toDomainIdentity(row identitysql.UserIdentity) UserIdentity {
 		ID:              row.ID,
 		UserID:          row.UserID,
 		Provider:        row.Provider,
+		Issuer:          row.Issuer,
 		ProviderSubject: row.ProviderSubject,
 		Email:           row.Email,
 		CreatedAt:       row.CreatedAt,

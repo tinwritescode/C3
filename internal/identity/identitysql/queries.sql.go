@@ -13,6 +13,15 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const acquireAdvisoryXactLock = `-- name: AcquireAdvisoryXactLock :exec
+SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))
+`
+
+func (q *Queries) AcquireAdvisoryXactLock(ctx context.Context, dollar_1 string) error {
+	_, err := q.db.Exec(ctx, acquireAdvisoryXactLock, dollar_1)
+	return err
+}
+
 const consumeAuthChallenge = `-- name: ConsumeAuthChallenge :execrows
 UPDATE auth_challenges
 SET consumed_at = $2
@@ -66,26 +75,43 @@ func (q *Queries) ConsumeAuthChallengeByMagicHash(ctx context.Context, arg Consu
 	return i, err
 }
 
+const consumeOIDCExchangeCode = `-- name: ConsumeOIDCExchangeCode :one
+DELETE FROM oidc_exchange_codes
+WHERE code_hash = $1
+RETURNING code_hash, user_id, expires_at, created_at
+`
+
+func (q *Queries) ConsumeOIDCExchangeCode(ctx context.Context, codeHash string) (OidcExchangeCode, error) {
+	row := q.db.QueryRow(ctx, consumeOIDCExchangeCode, codeHash)
+	var i OidcExchangeCode
+	err := row.Scan(
+		&i.CodeHash,
+		&i.UserID,
+		&i.ExpiresAt,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
 const consumeOIDCState = `-- name: ConsumeOIDCState :one
 DELETE FROM oidc_auth_states
 WHERE state_hash = $1
   AND provider = $2
-  AND expires_at > $3
-RETURNING state_hash, provider, nonce, pkce_verifier, redirect_to, expires_at, created_at
+RETURNING state_hash, provider, browser_binding_hash, nonce, pkce_verifier, redirect_to, expires_at, created_at
 `
 
 type ConsumeOIDCStateParams struct {
 	StateHash string
 	Provider  string
-	ExpiresAt time.Time
 }
 
 func (q *Queries) ConsumeOIDCState(ctx context.Context, arg ConsumeOIDCStateParams) (OidcAuthState, error) {
-	row := q.db.QueryRow(ctx, consumeOIDCState, arg.StateHash, arg.Provider, arg.ExpiresAt)
+	row := q.db.QueryRow(ctx, consumeOIDCState, arg.StateHash, arg.Provider)
 	var i OidcAuthState
 	err := row.Scan(
 		&i.StateHash,
 		&i.Provider,
+		&i.BrowserBindingHash,
 		&i.Nonce,
 		&i.PkceVerifier,
 		&i.RedirectTo,
@@ -123,17 +149,18 @@ func (q *Queries) CreateAuthChallenge(ctx context.Context, arg CreateAuthChallen
 	return err
 }
 
-const getLatestActiveChallengeByEmail = `-- name: GetLatestActiveChallengeByEmail :one
+const getLatestActiveChallengeByEmailForUpdate = `-- name: GetLatestActiveChallengeByEmailForUpdate :one
 SELECT id, email, otp_hash, magic_token_hash, attempts, max_attempts, expires_at, consumed_at, created_at
 FROM auth_challenges
 WHERE email = $1
   AND consumed_at IS NULL
 ORDER BY created_at DESC
 LIMIT 1
+FOR UPDATE
 `
 
-func (q *Queries) GetLatestActiveChallengeByEmail(ctx context.Context, email string) (AuthChallenge, error) {
-	row := q.db.QueryRow(ctx, getLatestActiveChallengeByEmail, email)
+func (q *Queries) GetLatestActiveChallengeByEmailForUpdate(ctx context.Context, email string) (AuthChallenge, error) {
+	row := q.db.QueryRow(ctx, getLatestActiveChallengeByEmailForUpdate, email)
 	var i AuthChallenge
 	err := row.Scan(
 		&i.ID,
@@ -172,25 +199,17 @@ func (q *Queries) GetRefreshTokenByHashForUpdate(ctx context.Context, tokenHash 
 	return i, err
 }
 
-const getUserByEmail = `-- name: GetUserByEmail :one
-SELECT id, email, display_name, role, email_verified_at, created_at, updated_at
-FROM users
-WHERE email = $1
+const getRefreshTokenFamilyByHash = `-- name: GetRefreshTokenFamilyByHash :one
+SELECT family_id
+FROM refresh_tokens
+WHERE token_hash = $1
 `
 
-func (q *Queries) GetUserByEmail(ctx context.Context, email string) (User, error) {
-	row := q.db.QueryRow(ctx, getUserByEmail, email)
-	var i User
-	err := row.Scan(
-		&i.ID,
-		&i.Email,
-		&i.DisplayName,
-		&i.Role,
-		&i.EmailVerifiedAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-	)
-	return i, err
+func (q *Queries) GetRefreshTokenFamilyByHash(ctx context.Context, tokenHash string) (uuid.UUID, error) {
+	row := q.db.QueryRow(ctx, getRefreshTokenFamilyByHash, tokenHash)
+	var family_id uuid.UUID
+	err := row.Scan(&family_id)
+	return family_id, err
 }
 
 const getUserByID = `-- name: GetUserByID :one
@@ -214,27 +233,29 @@ func (q *Queries) GetUserByID(ctx context.Context, id uuid.UUID) (User, error) {
 	return i, err
 }
 
-const getUserIdentityByProviderSubject = `-- name: GetUserIdentityByProviderSubject :one
-SELECT id, user_id, provider, provider_subject, email, created_at
-FROM user_identities
-WHERE provider = $1 AND provider_subject = $2
+const getUserByIssuerSubject = `-- name: GetUserByIssuerSubject :one
+SELECT u.id, u.email, u.display_name, u.role, u.email_verified_at, u.created_at, u.updated_at
+FROM user_identities ui
+JOIN users u ON u.id = ui.user_id
+WHERE ui.issuer = $1 AND ui.provider_subject = $2
 `
 
-type GetUserIdentityByProviderSubjectParams struct {
-	Provider        string
+type GetUserByIssuerSubjectParams struct {
+	Issuer          string
 	ProviderSubject string
 }
 
-func (q *Queries) GetUserIdentityByProviderSubject(ctx context.Context, arg GetUserIdentityByProviderSubjectParams) (UserIdentity, error) {
-	row := q.db.QueryRow(ctx, getUserIdentityByProviderSubject, arg.Provider, arg.ProviderSubject)
-	var i UserIdentity
+func (q *Queries) GetUserByIssuerSubject(ctx context.Context, arg GetUserByIssuerSubjectParams) (User, error) {
+	row := q.db.QueryRow(ctx, getUserByIssuerSubject, arg.Issuer, arg.ProviderSubject)
+	var i User
 	err := row.Scan(
 		&i.ID,
-		&i.UserID,
-		&i.Provider,
-		&i.ProviderSubject,
 		&i.Email,
+		&i.DisplayName,
+		&i.Role,
+		&i.EmailVerifiedAt,
 		&i.CreatedAt,
+		&i.UpdatedAt,
 	)
 	return i, err
 }
@@ -258,25 +279,49 @@ func (q *Queries) IncrementChallengeAttempts(ctx context.Context, id uuid.UUID) 
 	return i, err
 }
 
+const insertOIDCExchangeCode = `-- name: InsertOIDCExchangeCode :exec
+INSERT INTO oidc_exchange_codes (code_hash, user_id, expires_at, created_at)
+VALUES ($1, $2, $3, $4)
+`
+
+type InsertOIDCExchangeCodeParams struct {
+	CodeHash  string
+	UserID    uuid.UUID
+	ExpiresAt time.Time
+	CreatedAt time.Time
+}
+
+func (q *Queries) InsertOIDCExchangeCode(ctx context.Context, arg InsertOIDCExchangeCodeParams) error {
+	_, err := q.db.Exec(ctx, insertOIDCExchangeCode,
+		arg.CodeHash,
+		arg.UserID,
+		arg.ExpiresAt,
+		arg.CreatedAt,
+	)
+	return err
+}
+
 const insertOIDCState = `-- name: InsertOIDCState :exec
-INSERT INTO oidc_auth_states (state_hash, provider, nonce, pkce_verifier, redirect_to, expires_at, created_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7)
+INSERT INTO oidc_auth_states (state_hash, provider, browser_binding_hash, nonce, pkce_verifier, redirect_to, expires_at, created_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 `
 
 type InsertOIDCStateParams struct {
-	StateHash    string
-	Provider     string
-	Nonce        string
-	PkceVerifier string
-	RedirectTo   string
-	ExpiresAt    time.Time
-	CreatedAt    time.Time
+	StateHash          string
+	Provider           string
+	BrowserBindingHash string
+	Nonce              string
+	PkceVerifier       string
+	RedirectTo         string
+	ExpiresAt          time.Time
+	CreatedAt          time.Time
 }
 
 func (q *Queries) InsertOIDCState(ctx context.Context, arg InsertOIDCStateParams) error {
 	_, err := q.db.Exec(ctx, insertOIDCState,
 		arg.StateHash,
 		arg.Provider,
+		arg.BrowserBindingHash,
 		arg.Nonce,
 		arg.PkceVerifier,
 		arg.RedirectTo,
@@ -330,17 +375,19 @@ func (q *Queries) InvalidateActiveChallengesByEmail(ctx context.Context, arg Inv
 }
 
 const linkUserIdentity = `-- name: LinkUserIdentity :one
-INSERT INTO user_identities (id, user_id, provider, provider_subject, email, created_at)
-VALUES ($1, $2, $3, $4, $5, $6)
-ON CONFLICT (provider, provider_subject) DO UPDATE
-SET email = EXCLUDED.email
-RETURNING id, user_id, provider, provider_subject, email, created_at
+INSERT INTO user_identities (id, user_id, provider, issuer, provider_subject, email, created_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7)
+ON CONFLICT (issuer, provider_subject) DO UPDATE
+SET provider = EXCLUDED.provider,
+    email = EXCLUDED.email
+RETURNING id, user_id, provider, issuer, provider_subject, email, created_at
 `
 
 type LinkUserIdentityParams struct {
 	ID              uuid.UUID
 	UserID          uuid.UUID
 	Provider        string
+	Issuer          string
 	ProviderSubject string
 	Email           string
 	CreatedAt       time.Time
@@ -351,6 +398,7 @@ func (q *Queries) LinkUserIdentity(ctx context.Context, arg LinkUserIdentityPara
 		arg.ID,
 		arg.UserID,
 		arg.Provider,
+		arg.Issuer,
 		arg.ProviderSubject,
 		arg.Email,
 		arg.CreatedAt,
@@ -360,6 +408,7 @@ func (q *Queries) LinkUserIdentity(ctx context.Context, arg LinkUserIdentityPara
 		&i.ID,
 		&i.UserID,
 		&i.Provider,
+		&i.Issuer,
 		&i.ProviderSubject,
 		&i.Email,
 		&i.CreatedAt,
@@ -368,7 +417,7 @@ func (q *Queries) LinkUserIdentity(ctx context.Context, arg LinkUserIdentityPara
 }
 
 const listUserIdentitiesByUserID = `-- name: ListUserIdentitiesByUserID :many
-SELECT id, user_id, provider, provider_subject, email, created_at
+SELECT id, user_id, provider, issuer, provider_subject, email, created_at
 FROM user_identities
 WHERE user_id = $1
 ORDER BY created_at ASC, id ASC
@@ -387,6 +436,7 @@ func (q *Queries) ListUserIdentitiesByUserID(ctx context.Context, userID uuid.UU
 			&i.ID,
 			&i.UserID,
 			&i.Provider,
+			&i.Issuer,
 			&i.ProviderSubject,
 			&i.Email,
 			&i.CreatedAt,
@@ -479,4 +529,15 @@ func (q *Queries) UpsertUserByEmail(ctx context.Context, arg UpsertUserByEmailPa
 		&i.UpdatedAt,
 	)
 	return i, err
+}
+
+const userExistsByEmail = `-- name: UserExistsByEmail :one
+SELECT EXISTS(SELECT 1 FROM users WHERE email = $1)
+`
+
+func (q *Queries) UserExistsByEmail(ctx context.Context, email string) (bool, error) {
+	row := q.db.QueryRow(ctx, userExistsByEmail, email)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
 }

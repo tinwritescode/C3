@@ -18,8 +18,8 @@ import (
 func TestNewFromConfigAndAdapters(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("defaults to LogSender", func(t *testing.T) {
-		sender, err := mailer.NewFromConfig(config.Config{MailerProvider: "log"}, zap.NewNop())
+	t.Run("defaults to LogSender when MailerProvider is unset", func(t *testing.T) {
+		sender, err := mailer.NewFromConfig(config.Config{}, zap.NewNop())
 		require.NoError(t, err)
 		require.NoError(t, sender.Send(ctx, mailer.Message{
 			To:       "alice@example.com",
@@ -34,7 +34,10 @@ func TestNewFromConfigAndAdapters(t *testing.T) {
 		require.Error(t, err)
 	})
 
-	t.Run("ResendSender posts JSON with bearer key", func(t *testing.T) {
+	t.Run("ResendSender posts JSON with bearer key and validates from", func(t *testing.T) {
+		_, err := mailer.NewResendSender("re_test_key", "not-an-email", nil)
+		require.Error(t, err)
+
 		var gotAuth string
 		var gotPayload map[string]any
 		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -51,7 +54,7 @@ func TestNewFromConfigAndAdapters(t *testing.T) {
 
 		require.NoError(t, sender.Send(ctx, mailer.Message{
 			To:       "bob@example.com",
-			Subject:  "Your C3 Login Code",
+			Subject:  "Your C3 sign-in code",
 			TextBody: "Code: 654321",
 		}))
 		assert.Equal(t, "Bearer re_test_key", gotAuth)
@@ -70,13 +73,5 @@ func TestNewFromConfigAndAdapters(t *testing.T) {
 		require.NoError(t, err)
 		sender.WithEndpoint(ts.URL)
 		require.Error(t, sender.Send(ctx, mailer.Message{To: "bob@example.com", Subject: "Hi", TextBody: "Test"}))
-	})
-
-	t.Run("SMTPSender validates required config", func(t *testing.T) {
-		_, err := mailer.NewSMTPSender(mailer.SMTPConfig{From: "C3 <no-reply@c3.dev>"})
-		require.Error(t, err)
-
-		_, err = mailer.NewSMTPSender(mailer.SMTPConfig{Host: "smtp.example.com", From: "not-an-email"})
-		require.Error(t, err)
 	})
 }

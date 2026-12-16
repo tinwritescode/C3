@@ -13,10 +13,11 @@ CREATE TABLE IF NOT EXISTS user_identities (
     id               UUID         PRIMARY KEY,
     user_id          UUID         NOT NULL REFERENCES users (id) ON DELETE CASCADE,
     provider         TEXT         NOT NULL,
+    issuer           TEXT         NOT NULL,
     provider_subject TEXT         NOT NULL,
     email            TEXT         NOT NULL,
     created_at       TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
-    UNIQUE (provider, provider_subject)
+    UNIQUE (issuer, provider_subject)
 );
 
 CREATE INDEX IF NOT EXISTS idx_user_identities_user_id
@@ -34,6 +35,10 @@ CREATE TABLE IF NOT EXISTS auth_challenges (
     created_at       TIMESTAMPTZ  NOT NULL DEFAULT NOW()
 );
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_auth_challenges_active_email
+    ON auth_challenges (email)
+    WHERE consumed_at IS NULL;
+
 CREATE INDEX IF NOT EXISTS idx_auth_challenges_email_created
     ON auth_challenges (email, created_at DESC);
 
@@ -41,17 +46,28 @@ CREATE INDEX IF NOT EXISTS idx_auth_challenges_expires_at
     ON auth_challenges (expires_at);
 
 CREATE TABLE IF NOT EXISTS oidc_auth_states (
-    state_hash    TEXT         PRIMARY KEY,
-    provider      TEXT         NOT NULL,
-    nonce         TEXT         NOT NULL,
-    pkce_verifier TEXT         NOT NULL,
-    redirect_to   TEXT         NOT NULL DEFAULT '',
-    expires_at    TIMESTAMPTZ  NOT NULL,
-    created_at    TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+    state_hash           TEXT         PRIMARY KEY,
+    provider             TEXT         NOT NULL,
+    browser_binding_hash TEXT         NOT NULL,
+    nonce                TEXT         NOT NULL,
+    pkce_verifier        TEXT         NOT NULL,
+    redirect_to          TEXT         NOT NULL DEFAULT '',
+    expires_at           TIMESTAMPTZ  NOT NULL,
+    created_at           TIMESTAMPTZ  NOT NULL DEFAULT NOW()
 );
 
 CREATE INDEX IF NOT EXISTS idx_oidc_auth_states_expires_at
     ON oidc_auth_states (expires_at);
+
+CREATE TABLE IF NOT EXISTS oidc_exchange_codes (
+    code_hash  TEXT        PRIMARY KEY,
+    user_id    UUID        NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    expires_at TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_oidc_exchange_codes_expires_at
+    ON oidc_exchange_codes (expires_at);
 
 CREATE TABLE IF NOT EXISTS refresh_tokens (
     id             UUID         PRIMARY KEY,
@@ -75,6 +91,7 @@ CREATE INDEX IF NOT EXISTS idx_refresh_tokens_expires_at
 
 -- +goose Down
 DROP TABLE IF EXISTS refresh_tokens;
+DROP TABLE IF EXISTS oidc_exchange_codes;
 DROP TABLE IF EXISTS oidc_auth_states;
 DROP TABLE IF EXISTS auth_challenges;
 DROP TABLE IF EXISTS user_identities;

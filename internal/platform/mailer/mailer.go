@@ -1,17 +1,19 @@
 // Package mailer defines a narrow transactional email seam (Sender) for
 // Passwordless OTP / Magic Link delivery, with three built-in adapters:
-//   - LogSender    (default in dev/demo: logs messages via Uber Zap)
+//   - LogSender    (default in dev: logs messages via Uber Zap)
 //   - ResendSender (HTTPS API adapter for Resend)
-//   - SMTPSender   (standard net/smtp adapter for any SMTP relay)
+//   - SMTPSender   (context-aware net/smtp adapter with STARTTLS & RFC 5322 CRLF)
 package mailer
 
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/mail"
 	"net/smtp"
@@ -24,7 +26,10 @@ import (
 	"github.com/tinwritescode/C3/internal/config"
 )
 
-const defaultResendEndpoint = "https://api.resend.com/emails"
+const (
+	defaultResendEndpoint = "https://api.resend.com/emails"
+	defaultSMTPTimeout    = 15 * time.Second
+)
 
 // Message represents an outbound transactional email.
 type Message struct {
@@ -59,8 +64,8 @@ func NewFromConfig(cfg config.Config, log *zap.Logger) (Sender, error) {
 	}
 }
 
-// LogSender writes outbound messages to Uber Zap so local development and staging
-// work out-of-the-box with zero external email credentials.
+// LogSender writes outbound messages to Uber Zap so local development works
+// out-of-the-box with zero external email credentials.
 type LogSender struct {
 	log *zap.Logger
 }
@@ -79,7 +84,6 @@ func (s *LogSender) Send(_ context.Context, msg Message) error {
 		return errors.New("recipient email must not be empty")
 	}
 	s.log.Info("dev mailer dispatched message",
-		zap.String("to", msg.To),
 		zap.String("subject", msg.Subject),
 		zap.String("text_body", msg.TextBody),
 	)
@@ -99,8 +103,11 @@ func NewResendSender(apiKey, from string, client *http.Client) (*ResendSender, e
 	if strings.TrimSpace(apiKey) == "" {
 		return nil, errors.New("RESEND_API_KEY is required when MAILER_PROVIDER=resend")
 	}
-	if strings.TrimSpace(from) == "" {
-		return nil, errors.New("MAILER_FROM is required when MAILER_PROVIDER=resend")
+	if strings.ContainsAny(from, "\r\n") {
+		return nil, errors.New("MAILER_FROM must not contain CR or LF characters")
+	}
+	if _, err := mail.ParseAddress(from); err != nil {
+		return nil, fmt.Errorf("invalid MAILER_FROM address: %w", err)
 	}
 	if client == nil {
 		client = &http.Client{Timeout: 10 * time.Second}
@@ -155,7 +162,10 @@ func (s *ResendSender) Send(ctx context.Context, msg Message) error {
 	if err != nil {
 		return fmt.Errorf("send resend request: %w", err)
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
@@ -173,7 +183,8 @@ type SMTPConfig struct {
 	From     string
 }
 
-// SMTPSender delivers plain-text emails through any standard SMTP relay.
+// SMTPSender delivers plain-text emails through any standard SMTP relay with
+// context-bounded dialing/deadlines, STARTTLS upgrade, and RFC 5322 CRLF line endings.
 type SMTPSender struct {
 	cfg      SMTPConfig
 	fromAddr string
@@ -187,6 +198,9 @@ func NewSMTPSender(cfg SMTPConfig) (*SMTPSender, error) {
 	if cfg.Port <= 0 {
 		cfg.Port = 587
 	}
+	if strings.ContainsAny(cfg.From, "\r\n") {
+		return nil, errors.New("MAILER_FROM must not contain CR or LF characters")
+	}
 	parsedFrom, err := mail.ParseAddress(cfg.From)
 	if err != nil {
 		return nil, fmt.Errorf("invalid MAILER_FROM address: %w", err)
@@ -194,31 +208,75 @@ func NewSMTPSender(cfg SMTPConfig) (*SMTPSender, error) {
 	return &SMTPSender{cfg: cfg, fromAddr: parsedFrom.Address}, nil
 }
 
-// Send dispatches msg via net/smtp using PLAIN auth when credentials are provided.
+// Send dispatches msg via a context-aware SMTP connection with STARTTLS and CRLF normalization.
 func (s *SMTPSender) Send(ctx context.Context, msg Message) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	recipient, err := mail.ParseAddress(msg.To)
 	if err != nil {
 		return fmt.Errorf("invalid recipient address: %w", err)
 	}
-
-	// Reject CR/LF in headers to prevent SMTP header injection.
-	if strings.ContainsAny(msg.Subject, "\r\n") || strings.ContainsAny(s.cfg.From, "\r\n") {
+	if strings.ContainsAny(msg.Subject, "\r\n") {
 		return errors.New("email headers must not contain CR or LF characters")
 	}
 
-	addr := s.cfg.Host + ":" + strconv.Itoa(s.cfg.Port)
-	var auth smtp.Auth
-	if s.cfg.Username != "" {
-		auth = smtp.PlainAuth("", s.cfg.Username, s.cfg.Password, s.cfg.Host)
+	addr := net.JoinHostPort(s.cfg.Host, strconv.Itoa(s.cfg.Port))
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return fmt.Errorf("dial smtp %s: %w", addr, err)
 	}
 
-	raw := fmt.Sprintf("From: %s\r\nTo: %s\r\nSubject: %s\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n%s\r\n",
-		s.cfg.From, recipient.Address, msg.Subject, msg.TextBody)
-	if err := smtp.SendMail(addr, auth, s.fromAddr, []string{recipient.Address}, []byte(raw)); err != nil {
-		return fmt.Errorf("smtp send mail: %w", err)
+	deadline, hasDeadline := ctx.Deadline()
+	if !hasDeadline {
+		deadline = time.Now().Add(defaultSMTPTimeout)
 	}
-	return nil
+	if err := conn.SetDeadline(deadline); err != nil {
+		_ = conn.Close()
+		return fmt.Errorf("set smtp deadline: %w", err)
+	}
+
+	client, err := smtp.NewClient(conn, s.cfg.Host)
+	if err != nil {
+		_ = conn.Close()
+		return fmt.Errorf("init smtp client: %w", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	if ok, _ := client.Extension("STARTTLS"); ok {
+		if err := client.StartTLS(&tls.Config{
+			ServerName: s.cfg.Host,
+			MinVersion: tls.VersionTLS12,
+		}); err != nil {
+			return fmt.Errorf("smtp starttls: %w", err)
+		}
+	}
+
+	if s.cfg.Username != "" {
+		if err := client.Auth(smtp.PlainAuth("", s.cfg.Username, s.cfg.Password, s.cfg.Host)); err != nil {
+			return fmt.Errorf("smtp auth: %w", err)
+		}
+	}
+
+	if err := client.Mail(s.fromAddr); err != nil {
+		return fmt.Errorf("smtp mail from: %w", err)
+	}
+	if err := client.Rcpt(recipient.Address); err != nil {
+		return fmt.Errorf("smtp rcpt to: %w", err)
+	}
+	w, err := client.Data()
+	if err != nil {
+		return fmt.Errorf("smtp data: %w", err)
+	}
+
+	// RFC 5322 §2.3 requires CRLF line endings inside SMTP DATA payloads.
+	normalizedBody := strings.ReplaceAll(strings.ReplaceAll(msg.TextBody, "\r\n", "\n"), "\n", "\r\n")
+	raw := fmt.Sprintf("From: %s\r\nTo: %s\r\nSubject: %s\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n%s\r\n",
+		s.cfg.From, recipient.Address, msg.Subject, normalizedBody)
+	if _, err := io.WriteString(w, raw); err != nil {
+		_ = w.Close()
+		return fmt.Errorf("smtp write body: %w", err)
+	}
+	if err := w.Close(); err != nil {
+		return fmt.Errorf("smtp finalize data: %w", err)
+	}
+	return client.Quit()
 }

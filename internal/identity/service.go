@@ -2,6 +2,7 @@ package identity
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -22,6 +23,8 @@ import (
 	"github.com/tinwritescode/C3/internal/platform/mailer"
 )
 
+const oidcExchangeCodeTTL = 60 * time.Second
+
 // TokenIssuer is the narrow seam Service needs to mint short-lived access JWTs.
 // *auth.TokenManager satisfies this interface automatically without coupling
 // identity.Service to golang-jwt or echo-jwt.
@@ -29,30 +32,35 @@ type TokenIssuer interface {
 	Issue(userID, role string) (accessToken string, expiresIn int64, err error)
 }
 
-// ServiceConfig tunes lifetimes, retry caps, and allowed OIDC redirect origins.
+// ServiceConfig tunes lifetimes, retry caps, OTP HMAC secret, and allowed OIDC redirect origins.
 type ServiceConfig struct {
-	PublicBaseURL          string
-	PasswordlessTTL        time.Duration
-	PasswordlessMaxAttempt int32
-	OIDCStateTTL           time.Duration
-	RefreshTokenTTL        time.Duration
-	AllowedRedirectOrigins []string
+	FrontendBaseURL            string
+	OTPSecret                  string
+	PasswordlessTTL            time.Duration
+	PasswordlessMaxAttempt     int32
+	PasswordlessResendCooldown time.Duration
+	OIDCStateTTL               time.Duration
+	RefreshTokenTTL            time.Duration
+	AllowedRedirectOrigins     []string
 }
 
 // Service owns all identity business rules (Passwordless OTP + Magic Link,
-// OIDC Authorization Code + PKCE S256, account linking, and RFC 9700 Refresh Token rotation).
+// OIDC Authorization Code + PKCE S256 + browser cookie binding, account linking,
+// and RFC 9700 Refresh Token rotation).
 // Zero Echo, Huma, net/http, JWT, or pgx imports!
 type Service struct {
 	repo      Repository
 	tokens    TokenIssuer
 	mail      mailer.Sender
 	providers map[string]OIDCProvider
+	otpKey    []byte
 	cfg       ServiceConfig
 	log       *zap.Logger
 	now       func() time.Time
 }
 
-// NewService wires explicit dependencies for the identity domain.
+// NewService wires explicit dependencies for the identity domain and validates
+// that no two OIDC providers share the same name.
 func NewService(
 	repo Repository,
 	tokens TokenIssuer,
@@ -60,7 +68,7 @@ func NewService(
 	providers []OIDCProvider,
 	cfg ServiceConfig,
 	log *zap.Logger,
-) *Service {
+) (*Service, error) {
 	if log == nil {
 		log = zap.NewNop()
 	}
@@ -70,26 +78,41 @@ func NewService(
 	if cfg.PasswordlessMaxAttempt <= 0 {
 		cfg.PasswordlessMaxAttempt = 5
 	}
+	if cfg.PasswordlessResendCooldown < 0 {
+		cfg.PasswordlessResendCooldown = 0
+	}
 	if cfg.OIDCStateTTL <= 0 {
 		cfg.OIDCStateTTL = 10 * time.Minute
 	}
 	if cfg.RefreshTokenTTL <= 0 {
 		cfg.RefreshTokenTTL = 30 * 24 * time.Hour
 	}
-	cfg.PublicBaseURL = strings.TrimRight(strings.TrimSpace(cfg.PublicBaseURL), "/")
-	if cfg.PublicBaseURL == "" {
-		cfg.PublicBaseURL = "http://localhost:8080"
+	cfg.FrontendBaseURL = strings.TrimRight(strings.TrimSpace(cfg.FrontendBaseURL), "/")
+	if cfg.FrontendBaseURL == "" {
+		cfg.FrontendBaseURL = "http://localhost:4321"
 	}
+
+	// Derive a domain-separated 256-bit HMAC key for 6-digit OTP hashing so DB read
+	// exposure cannot offline-crack the 10^6 OTP space.
+	otpSecret := cfg.OTPSecret
+	if otpSecret == "" {
+		return nil, errors.New("identity OTPSecret must not be empty")
+	}
+	keyMac := sha256.Sum256([]byte("c3-identity-otp-hmac-v1:" + otpSecret))
 
 	provMap := make(map[string]OIDCProvider, len(providers))
 	for _, p := range providers {
 		if p == nil {
 			continue
 		}
-		info := p.Info()
-		if name := strings.ToLower(strings.TrimSpace(info.Name)); name != "" {
-			provMap[name] = p
+		name := strings.ToLower(strings.TrimSpace(p.Info().Name))
+		if name == "" {
+			continue
 		}
+		if _, dup := provMap[name]; dup {
+			return nil, fmt.Errorf("%w: %s", ErrDuplicateProvider, name)
+		}
+		provMap[name] = p
 	}
 
 	return &Service{
@@ -97,10 +120,11 @@ func NewService(
 		tokens:    tokens,
 		mail:      mail,
 		providers: provMap,
+		otpKey:    keyMac[:],
 		cfg:       cfg,
 		log:       log,
 		now:       func() time.Time { return time.Now().UTC() },
-	}
+	}, nil
 }
 
 // ListProviders returns metadata for every configured OIDC provider sorted by name.
@@ -116,8 +140,9 @@ func (s *Service) ListProviders() []ProviderInfo {
 }
 
 // StartPasswordless creates a single-use unified Passwordless challenge (6-digit OTP
-// + 256-bit Magic Link token), stores only SHA-256 hashes in the repository, and
-// dispatches the email through the configured mailer.Sender seam.
+// + 256-bit Magic Link token), stores only keyed HMAC / SHA-256 hashes in the repository,
+// enforces a per-email resend cooldown (silently returning nil for anti-enumeration),
+// and dispatches the email through the configured mailer.Sender seam.
 func (s *Service) StartPasswordless(ctx context.Context, rawEmail string) error {
 	email, err := normalizeEmail(rawEmail)
 	if err != nil {
@@ -134,27 +159,33 @@ func (s *Service) StartPasswordless(ctx context.Context, rawEmail string) error 
 	}
 
 	now := s.now()
+	challengeID := uuid.New()
 	ch := AuthChallenge{
-		ID:             uuid.New(),
+		ID:             challengeID,
 		Email:          email,
-		OTPHash:        hashOTP(email, otpCode),
+		OTPHash:        s.hashOTP(challengeID, email, otpCode),
 		MagicTokenHash: sha256Hex(magicToken),
 		MaxAttempts:    s.cfg.PasswordlessMaxAttempt,
 		ExpiresAt:      now.Add(s.cfg.PasswordlessTTL),
 		CreatedAt:      now,
 	}
-	if err := s.repo.CreateAuthChallenge(ctx, ch); err != nil {
+	if err := s.repo.CreateAuthChallenge(ctx, ch, s.cfg.PasswordlessResendCooldown); err != nil {
+		if errors.Is(err, ErrResendCooldown) {
+			// Preserve anti-enumeration and protect victim's active OTP from DoS invalidation.
+			s.log.Info("passwordless resend suppressed by cooldown")
+			return nil
+		}
 		return err
 	}
 
-	magicLink := fmt.Sprintf("%s/auth/magic?token=%s", s.cfg.PublicBaseURL, url.QueryEscape(magicToken))
+	magicLink := fmt.Sprintf("%s/auth/magic?token=%s", s.cfg.FrontendBaseURL, url.QueryEscape(magicToken))
 	mins := int(s.cfg.PasswordlessTTL.Minutes())
 	if mins < 1 {
 		mins = 1
 	}
 
 	textBody := fmt.Sprintf(
-		"Your C3 sign-in code is: %s\n\nOr complete sign-in with your one-time magic link (POST token to /api/v1/auth/passwordless/verify):\n%s\n\nThis code expires in %d minutes and can only be used once.",
+		"Your C3 sign-in code is: %s\n\nOr open your one-time magic link:\n%s\n\nThis code expires in %d minutes and can only be used once.",
 		otpCode, magicLink, mins,
 	)
 	htmlBody := fmt.Sprintf(
@@ -162,9 +193,10 @@ func (s *Service) StartPasswordless(ctx context.Context, rawEmail string) error 
 		otpCode, magicLink, mins,
 	)
 
+	// Keep plaintext OTP out of Subject so lock screens and MTA headers never expose it.
 	if err := s.mail.Send(ctx, mailer.Message{
 		To:       email,
-		Subject:  fmt.Sprintf("Your C3 sign-in code: %s", otpCode),
+		Subject:  "Your C3 sign-in code",
 		TextBody: textBody,
 		HTMLBody: htmlBody,
 	}); err != nil {
@@ -173,14 +205,13 @@ func (s *Service) StartPasswordless(ctx context.Context, rawEmail string) error 
 
 	s.log.Info("passwordless challenge issued",
 		zap.String("challenge_id", ch.ID.String()),
-		zap.String("email", email),
 	)
 	return nil
 }
 
-// VerifyPasswordlessOTP validates a 6-digit OTP bound to rawEmail, enforces attempt
-// limits and expiry, atomically consumes the challenge, upserts the verified user,
-// and mints a fresh TokenPair (access JWT + refresh token family).
+// VerifyPasswordlessOTP atomically locks and validates the active 6-digit OTP for rawEmail,
+// enforces attempt limits and expiry inside one transaction (zero TOCTOU race), upserts the
+// verified user, and mints a fresh TokenPair (access JWT + refresh token family).
 func (s *Service) VerifyPasswordlessOTP(ctx context.Context, rawEmail, rawCode string) (TokenPair, error) {
 	email, err := normalizeEmail(rawEmail)
 	if err != nil {
@@ -191,34 +222,13 @@ func (s *Service) VerifyPasswordlessOTP(ctx context.Context, rawEmail, rawCode s
 		return TokenPair{}, ErrInvalidOTPCode
 	}
 
-	ch, err := s.repo.GetLatestActiveChallengeByEmail(ctx, email)
-	if err != nil {
-		return TokenPair{}, ErrInvalidOTPCode
-	}
-
 	now := s.now()
-	if !ch.ExpiresAt.After(now) {
-		return TokenPair{}, ErrInvalidOTPCode
-	}
-	if ch.Attempts >= ch.MaxAttempts {
-		return TokenPair{}, ErrTooManyAttempts
-	}
-
-	expected := hashOTP(email, code)
-	if subtle.ConstantTimeCompare([]byte(ch.OTPHash), []byte(expected)) != 1 {
-		attempts, maxAttempts, incErr := s.repo.IncrementChallengeAttempts(ctx, ch.ID)
-		if incErr == nil && attempts >= maxAttempts {
-			return TokenPair{}, ErrTooManyAttempts
-		}
-		return TokenPair{}, ErrInvalidOTPCode
-	}
-
-	consumed, err := s.repo.ConsumeAuthChallenge(ctx, ch.ID, now)
+	_, err = s.repo.VerifyAndConsumeOTP(ctx, email, func(ch AuthChallenge) bool {
+		expected := s.hashOTP(ch.ID, ch.Email, code)
+		return subtle.ConstantTimeCompare([]byte(ch.OTPHash), []byte(expected)) == 1
+	}, now)
 	if err != nil {
 		return TokenPair{}, err
-	}
-	if !consumed {
-		return TokenPair{}, ErrInvalidOTPCode
 	}
 
 	return s.completeEmailLogin(ctx, email, "", now)
@@ -234,70 +244,95 @@ func (s *Service) VerifyMagicLink(ctx context.Context, rawToken string) (TokenPa
 	now := s.now()
 	ch, err := s.repo.ConsumeAuthChallengeByMagicHash(ctx, sha256Hex(tok), now)
 	if err != nil {
-		return TokenPair{}, ErrInvalidMagicToken
+		return TokenPair{}, err
 	}
 	return s.completeEmailLogin(ctx, ch.Email, "", now)
 }
 
-// StartOIDC generates single-use CSRF state, OIDC nonce, and RFC 7636 PKCE S256
-// verifier, persists them server-side, and returns the provider's authorization URL.
-func (s *Service) StartOIDC(ctx context.Context, providerName, redirectTo string) (string, error) {
+// StartOIDC generates single-use CSRF state, browser-binding cookie secret, OIDC nonce,
+// and RFC 7636 PKCE S256 verifier, persists them server-side, and returns the provider's
+// authorization URL alongside the cookie value for the handler to set.
+func (s *Service) StartOIDC(ctx context.Context, providerName, redirectTo string) (StartOIDCResult, error) {
 	provider, err := s.getProvider(providerName)
 	if err != nil {
-		return "", err
+		return StartOIDCResult{}, err
 	}
 	if err := s.validateRedirectTarget(redirectTo); err != nil {
-		return "", err
+		return StartOIDCResult{}, err
 	}
 
 	state, err := generateRandomToken(32)
 	if err != nil {
-		return "", fmt.Errorf("generate oidc state: %w", err)
+		return StartOIDCResult{}, fmt.Errorf("generate oidc state: %w", err)
+	}
+	browserBinding, err := generateRandomToken(32)
+	if err != nil {
+		return StartOIDCResult{}, fmt.Errorf("generate oidc browser binding: %w", err)
 	}
 	nonce, err := generateRandomToken(24)
 	if err != nil {
-		return "", fmt.Errorf("generate oidc nonce: %w", err)
+		return StartOIDCResult{}, fmt.Errorf("generate oidc nonce: %w", err)
 	}
 	// RFC 7636 §4.1: PKCE code_verifier is 43–128 URL-safe characters (32 random bytes -> 43 base64url chars).
 	pkceVerifier, err := generateRandomToken(32)
 	if err != nil {
-		return "", fmt.Errorf("generate pkce verifier: %w", err)
+		return StartOIDCResult{}, fmt.Errorf("generate pkce verifier: %w", err)
 	}
 
 	now := s.now()
 	if err := s.repo.SaveOIDCState(ctx, OIDCState{
-		StateHash:    sha256Hex(state),
-		Provider:     provider.Info().Name,
-		Nonce:        nonce,
-		PKCEVerifier: pkceVerifier,
-		RedirectTo:   strings.TrimSpace(redirectTo),
-		ExpiresAt:    now.Add(s.cfg.OIDCStateTTL),
-		CreatedAt:    now,
+		StateHash:          sha256Hex(state),
+		Provider:           provider.Info().Name,
+		BrowserBindingHash: sha256Hex(browserBinding),
+		Nonce:              nonce,
+		PKCEVerifier:       pkceVerifier,
+		RedirectTo:         strings.TrimSpace(redirectTo),
+		ExpiresAt:          now.Add(s.cfg.OIDCStateTTL),
+		CreatedAt:          now,
 	}); err != nil {
-		return "", err
+		return StartOIDCResult{}, err
 	}
 
-	return provider.AuthCodeURL(state, nonce, pkceVerifier), nil
+	return StartOIDCResult{
+		AuthorizationURL:     provider.AuthCodeURL(state, nonce, pkceVerifier),
+		BrowserBindingCookie: browserBinding,
+	}, nil
 }
 
-// CompleteOIDC atomically consumes the server-side state (CSRF + replay protection),
-// exchanges the authorization code with PKCE verifier, verifies the signed OIDC ID Token
-// and nonce, links or creates the user account, and issues a TokenPair.
-func (s *Service) CompleteOIDC(ctx context.Context, providerName, rawState, code string) (TokenPair, string, error) {
+// CompleteOIDC enforces browser cookie binding (RFC 9700 §2.1 Login CSRF defense),
+// atomically consumes state, exchanges the authorization code with the PKCE verifier,
+// verifies the signed OIDC ID Token and nonce, links or creates the user under the
+// issuer trust policy, and either returns a TokenPair (API callback) or mints a 60s
+// single-use exchange code appended to RedirectTo (SPA callback).
+func (s *Service) CompleteOIDC(ctx context.Context, providerName, rawState, code, providerErr, rawBrowserBinding string) (OIDCCallbackResult, error) {
 	provider, err := s.getProvider(providerName)
 	if err != nil {
-		return TokenPair{}, "", err
+		return OIDCCallbackResult{}, err
 	}
 	state := strings.TrimSpace(rawState)
-	code = strings.TrimSpace(code)
-	if state == "" || code == "" {
-		return TokenPair{}, "", ErrInvalidOIDCState
+	binding := strings.TrimSpace(rawBrowserBinding)
+	if state == "" || binding == "" {
+		return OIDCCallbackResult{}, ErrInvalidOIDCState
 	}
 
 	now := s.now()
 	savedState, err := s.repo.ConsumeOIDCState(ctx, sha256Hex(state), provider.Info().Name, now)
 	if err != nil {
-		return TokenPair{}, "", ErrInvalidOIDCState
+		return OIDCCallbackResult{}, err
+	}
+
+	// RFC 9700 §2.1 / §4.7.1: verify the browser completing the callback is the same browser that started it.
+	if subtle.ConstantTimeCompare([]byte(savedState.BrowserBindingHash), []byte(sha256Hex(binding))) != 1 {
+		return OIDCCallbackResult{}, ErrInvalidOIDCState
+	}
+
+	if strings.TrimSpace(providerErr) != "" {
+		return OIDCCallbackResult{}, ErrOIDCAccessDenied
+	}
+
+	code = strings.TrimSpace(code)
+	if code == "" {
+		return OIDCCallbackResult{}, ErrOIDCExchangeFailed
 	}
 
 	claims, err := provider.ExchangeAndVerify(ctx, code, savedState.PKCEVerifier, savedState.Nonce)
@@ -306,70 +341,87 @@ func (s *Service) CompleteOIDC(ctx context.Context, providerName, rawState, code
 			zap.String("provider", provider.Info().Name),
 			zap.Error(err),
 		)
-		return TokenPair{}, "", ErrOIDCExchangeFailed
+		return OIDCCallbackResult{}, ErrOIDCExchangeFailed
 	}
 
-	if strings.TrimSpace(claims.Subject) == "" {
-		return TokenPair{}, "", ErrOIDCExchangeFailed
+	if strings.TrimSpace(claims.Subject) == "" || strings.TrimSpace(claims.Issuer) == "" {
+		return OIDCCallbackResult{}, ErrOIDCExchangeFailed
 	}
 
 	email, err := normalizeEmail(claims.Email)
 	if err != nil {
-		return TokenPair{}, "", ErrInvalidEmail
+		return OIDCCallbackResult{}, ErrInvalidEmail
 	}
-	// Security invariant: never auto-link or trust an unverified OIDC email (prevents account takeover).
 	if !claims.EmailVerified {
-		return TokenPair{}, "", ErrUnverifiedOIDCEmail
+		return OIDCCallbackResult{}, ErrUnverifiedOIDCEmail
 	}
 
-	// 1. Prefer existing (provider, sub) link if this OIDC identity has signed in before.
-	user, err := s.repo.GetUserByOIDCIdentity(ctx, provider.Info().Name, claims.Subject)
-	if err != nil {
-		if !errors.Is(err, ErrUserNotFound) {
-			return TokenPair{}, "", err
-		}
-		// 2. Otherwise upsert by verified email so Google + Passwordless share ONE account.
-		verifiedAt := now
-		user, err = s.repo.UpsertUserByEmail(ctx, User{
-			ID:              uuid.New(),
-			Email:           email,
-			DisplayName:     strings.TrimSpace(claims.DisplayName),
-			Role:            "member",
-			EmailVerifiedAt: &verifiedAt,
-			CreatedAt:       now,
-			UpdatedAt:       now,
-		})
-		if err != nil {
-			return TokenPair{}, "", err
-		}
-	}
-
-	if _, err := s.repo.LinkUserIdentity(ctx, UserIdentity{
+	candidate := newVerifiedUser(email, strings.TrimSpace(claims.DisplayName), now)
+	ident := UserIdentity{
 		ID:              uuid.New(),
-		UserID:          user.ID,
 		Provider:        provider.Info().Name,
+		Issuer:          claims.Issuer,
 		ProviderSubject: claims.Subject,
 		Email:           email,
 		CreatedAt:       now,
-	}); err != nil {
-		return TokenPair{}, "", err
 	}
 
-	pair, err := s.mintTokenPair(ctx, user, uuid.New(), now)
+	user, err := s.repo.ResolveOrCreateOIDCUser(ctx, candidate, ident, provider.TrustsEmailForAutoLinking(claims))
 	if err != nil {
-		return TokenPair{}, "", err
+		return OIDCCallbackResult{}, err
 	}
 
 	s.log.Info("oidc login succeeded",
 		zap.String("provider", provider.Info().Name),
 		zap.String("user_id", user.ID.String()),
 	)
-	return pair, savedState.RedirectTo, nil
+
+	// When a validated SPA redirect_to was requested, never place tokens in the URL:
+	// mint a 60s single-use exchange code that the SPA swaps via POST /api/v1/auth/oidc/exchange.
+	if savedState.RedirectTo != "" {
+		exchangeCode, err := generateRandomToken(32)
+		if err != nil {
+			return OIDCCallbackResult{}, fmt.Errorf("generate oidc exchange code: %w", err)
+		}
+		if err := s.repo.SaveOIDCExchangeCode(ctx, OIDCExchangeCode{
+			CodeHash:  sha256Hex(exchangeCode),
+			UserID:    user.ID,
+			ExpiresAt: now.Add(oidcExchangeCodeTTL),
+			CreatedAt: now,
+		}); err != nil {
+			return OIDCCallbackResult{}, err
+		}
+		redirectURL, err := appendQueryParam(savedState.RedirectTo, "code", exchangeCode)
+		if err != nil {
+			return OIDCCallbackResult{}, err
+		}
+		return OIDCCallbackResult{RedirectURL: redirectURL}, nil
+	}
+
+	pair, err := s.mintTokenPair(ctx, user, uuid.New(), now)
+	if err != nil {
+		return OIDCCallbackResult{}, err
+	}
+	return OIDCCallbackResult{TokenPair: &pair}, nil
 }
 
-// Refresh rotates a valid single-use refresh token inside one atomic transaction.
-// Replaying an already-rotated or revoked token revokes the entire session family
-// (RFC 9700) and returns ErrRefreshTokenReused.
+// ExchangeOIDCCode atomically consumes a 60s single-use OIDC handoff code and mints a TokenPair.
+func (s *Service) ExchangeOIDCCode(ctx context.Context, rawCode string) (TokenPair, error) {
+	code := strings.TrimSpace(rawCode)
+	if len(code) < 16 {
+		return TokenPair{}, ErrInvalidExchangeCode
+	}
+	now := s.now()
+	user, err := s.repo.ConsumeOIDCExchangeCode(ctx, sha256Hex(code), now)
+	if err != nil {
+		return TokenPair{}, err
+	}
+	return s.mintTokenPair(ctx, user, uuid.New(), now)
+}
+
+// Refresh rotates a valid single-use refresh token inside a family-serialized transaction.
+// Replaying an already-rotated token revokes the entire session family (RFC 9700)
+// and returns ErrRefreshTokenReused.
 func (s *Service) Refresh(ctx context.Context, rawRefreshToken string) (TokenPair, error) {
 	raw := strings.TrimSpace(rawRefreshToken)
 	if len(raw) < 16 {
@@ -437,8 +489,16 @@ func (s *Service) GetProfile(ctx context.Context, userID uuid.UUID) (UserProfile
 }
 
 func (s *Service) completeEmailLogin(ctx context.Context, email, displayName string, now time.Time) (TokenPair, error) {
+	user, err := s.repo.UpsertUserByEmail(ctx, newVerifiedUser(email, displayName, now))
+	if err != nil {
+		return TokenPair{}, err
+	}
+	return s.mintTokenPair(ctx, user, uuid.New(), now)
+}
+
+func newVerifiedUser(email, displayName string, now time.Time) User {
 	verifiedAt := now
-	user, err := s.repo.UpsertUserByEmail(ctx, User{
+	return User{
 		ID:              uuid.New(),
 		Email:           email,
 		DisplayName:     displayName,
@@ -446,11 +506,7 @@ func (s *Service) completeEmailLogin(ctx context.Context, email, displayName str
 		EmailVerifiedAt: &verifiedAt,
 		CreatedAt:       now,
 		UpdatedAt:       now,
-	})
-	if err != nil {
-		return TokenPair{}, err
 	}
-	return s.mintTokenPair(ctx, user, uuid.New(), now)
 }
 
 func (s *Service) mintTokenPair(ctx context.Context, user User, familyID uuid.UUID, now time.Time) (TokenPair, error) {
@@ -497,8 +553,11 @@ func (s *Service) validateRedirectTarget(raw string) error {
 	if target == "" {
 		return nil
 	}
+	if strings.ContainsAny(target, "\r\n") {
+		return ErrInvalidRedirectTarget
+	}
 	parsed, err := url.Parse(target)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil {
 		return ErrInvalidRedirectTarget
 	}
 	origin := strings.ToLower(parsed.Scheme + "://" + parsed.Host)
@@ -510,6 +569,27 @@ func (s *Service) validateRedirectTarget(raw string) error {
 	return ErrInvalidRedirectTarget
 }
 
+func (s *Service) hashOTP(challengeID uuid.UUID, email, code string) string {
+	mac := hmac.New(sha256.New, s.otpKey)
+	_, _ = mac.Write([]byte(challengeID.String()))
+	_, _ = mac.Write([]byte{'\n'})
+	_, _ = mac.Write([]byte(email))
+	_, _ = mac.Write([]byte{'\n'})
+	_, _ = mac.Write([]byte(code))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func appendQueryParam(rawURL, key, val string) (string, error) {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return "", fmt.Errorf("parse redirect_to: %w", err)
+	}
+	q := parsed.Query()
+	q.Set(key, val)
+	parsed.RawQuery = q.Encode()
+	return parsed.String(), nil
+}
+
 func normalizeEmail(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || len(trimmed) > 254 {
@@ -519,7 +599,6 @@ func normalizeEmail(raw string) (string, error) {
 	if err != nil || addr.Address == "" || !strings.Contains(addr.Address, "@") {
 		return "", ErrInvalidEmail
 	}
-	// Reject display-name syntax like "Alice <alice@example.com>" — expect plain email.
 	if !strings.EqualFold(addr.Address, trimmed) {
 		return "", ErrInvalidEmail
 	}
@@ -545,10 +624,6 @@ func generateRandomToken(byteLen int) (string, error) {
 		return "", err
 	}
 	return base64.RawURLEncoding.EncodeToString(buf), nil
-}
-
-func hashOTP(email, code string) string {
-	return sha256Hex(email + "\n" + code)
 }
 
 func sha256Hex(raw string) string {

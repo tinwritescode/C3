@@ -105,22 +105,28 @@ func run() error {
 
 	// 7. Wire identity feature slice (Passwordless OTP + Magic Link, Google/OIDC PKCE, Refresh Token rotation).
 	identityRepo := identity.NewPostgresRepository(pool)
-	identityService := identity.NewService(
+	identityService, err := identity.NewService(
 		identityRepo,
 		tokenManager,
 		mailSender,
 		oidcProviders,
 		identity.ServiceConfig{
-			PublicBaseURL:          cfg.PublicBaseURL,
-			PasswordlessTTL:        cfg.PasswordlessTTL,
-			PasswordlessMaxAttempt: cfg.PasswordlessMaxAttempts,
-			OIDCStateTTL:           cfg.OIDCStateTTL,
-			RefreshTokenTTL:        cfg.RefreshTokenTTL,
-			AllowedRedirectOrigins: cfg.OIDCAllowedRedirectOrigins,
+			FrontendBaseURL:            cfg.FrontendBaseURL,
+			OTPSecret:                  cfg.JWTSecret,
+			PasswordlessTTL:            cfg.PasswordlessTTL,
+			PasswordlessMaxAttempt:     cfg.PasswordlessMaxAttempts,
+			PasswordlessResendCooldown: cfg.PasswordlessResendCooldown,
+			OIDCStateTTL:               cfg.OIDCStateTTL,
+			RefreshTokenTTL:            cfg.RefreshTokenTTL,
+			AllowedRedirectOrigins:     cfg.OIDCAllowedRedirectOrigins,
 		},
 		log.Named("identity"),
 	)
-	identityHandler := identity.NewHandler(identityService, log.Named("identity.http"))
+	if err != nil {
+		return err
+	}
+	secureCookies := cfg.IsProduction() || strings.HasPrefix(strings.ToLower(strings.TrimSpace(cfg.PublicBaseURL)), "https://")
+	identityHandler := identity.NewHandler(identityService, secureCookies, log.Named("identity.http"))
 	identityHandler.RegisterPublicRoutes(srv.API())
 	identityHandler.RegisterProtectedRoutes(protectedAPI)
 
@@ -143,7 +149,12 @@ func initOIDCProviders(ctx context.Context, cfg config.Config, log *zap.Logger) 
 	defer cancel()
 
 	var providers []identity.OIDCProvider
-	if cfg.OIDCGoogleClientID != "" && cfg.OIDCGoogleClientSecret != "" {
+	hasGoogleID := strings.TrimSpace(cfg.OIDCGoogleClientID) != ""
+	hasGoogleSecret := strings.TrimSpace(cfg.OIDCGoogleClientSecret) != ""
+	if hasGoogleID != hasGoogleSecret {
+		return nil, fmt.Errorf("incomplete Google OIDC config: both OIDC_GOOGLE_CLIENT_ID and OIDC_GOOGLE_CLIENT_SECRET are required")
+	}
+	if hasGoogleID && hasGoogleSecret {
 		redirectURL := strings.TrimSpace(cfg.OIDCGoogleRedirectURL)
 		if redirectURL == "" {
 			redirectURL = baseURL + "/api/v1/auth/oidc/google/callback"
@@ -164,19 +175,38 @@ func initOIDCProviders(ctx context.Context, cfg config.Config, log *zap.Logger) 
 		log.Info("oidc provider enabled", zap.String("provider", "google"), zap.String("redirect_url", redirectURL))
 	}
 
-	if cfg.OIDCCustomName != "" && cfg.OIDCCustomIssuerURL != "" && cfg.OIDCCustomClientID != "" && cfg.OIDCCustomClientSecret != "" {
-		name := strings.ToLower(strings.TrimSpace(cfg.OIDCCustomName))
+	customFields := []string{
+		strings.TrimSpace(cfg.OIDCCustomName),
+		strings.TrimSpace(cfg.OIDCCustomIssuerURL),
+		strings.TrimSpace(cfg.OIDCCustomClientID),
+		strings.TrimSpace(cfg.OIDCCustomClientSecret),
+	}
+	customSet := 0
+	for _, f := range customFields {
+		if f != "" {
+			customSet++
+		}
+	}
+	if customSet > 0 && customSet < len(customFields) {
+		return nil, fmt.Errorf("incomplete custom OIDC config: OIDC_CUSTOM_NAME, OIDC_CUSTOM_ISSUER_URL, OIDC_CUSTOM_CLIENT_ID, and OIDC_CUSTOM_CLIENT_SECRET must all be set")
+	}
+	if customSet == len(customFields) {
+		name := strings.ToLower(customFields[0])
+		if name == "google" && hasGoogleID {
+			return nil, fmt.Errorf("%w: %s", identity.ErrDuplicateProvider, name)
+		}
 		redirectURL := strings.TrimSpace(cfg.OIDCCustomRedirectURL)
 		if redirectURL == "" {
 			redirectURL = baseURL + "/api/v1/auth/oidc/" + name + "/callback"
 		}
 		customProv, err := identity.NewCoreOSOIDCProvider(initCtx, identity.OIDCProviderConfig{
-			Name:         name,
-			IssuerURL:    cfg.OIDCCustomIssuerURL,
-			ClientID:     cfg.OIDCCustomClientID,
-			ClientSecret: cfg.OIDCCustomClientSecret,
-			RedirectURL:  redirectURL,
-			HTTPClient:   oidcHTTP,
+			Name:                 name,
+			IssuerURL:            cfg.OIDCCustomIssuerURL,
+			ClientID:             cfg.OIDCCustomClientID,
+			ClientSecret:         cfg.OIDCCustomClientSecret,
+			RedirectURL:          redirectURL,
+			TrustEmailForLinking: cfg.OIDCCustomTrustEmailLink,
+			HTTPClient:           oidcHTTP,
 		})
 		if err != nil {
 			return nil, err

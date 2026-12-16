@@ -23,7 +23,9 @@ type tokenInput struct {
 }
 
 type tokenOutput struct {
-	Body struct {
+	CacheControl string `header:"Cache-Control" example:"no-store"`
+	Pragma       string `header:"Pragma" example:"no-cache"`
+	Body         struct {
 		AccessToken string `json:"access_token" doc:"Signed HS256 JWT bearer token"`
 		TokenType   string `json:"token_type" example:"Bearer" doc:"HTTP Authorization scheme"`
 		ExpiresIn   int64  `json:"expires_in" example:"3600" doc:"Token lifetime in seconds"`
@@ -66,7 +68,10 @@ func RegisterRoutes(api huma.API, tm *TokenManager, creds DemoCredentials, log *
 			return nil, huma.Error500InternalServerError("internal server error")
 		}
 
-		resp := &tokenOutput{}
+		resp := &tokenOutput{
+			CacheControl: "no-store",
+			Pragma:       "no-cache",
+		}
 		resp.Body.AccessToken = token
 		resp.Body.TokenType = "Bearer"
 		resp.Body.ExpiresIn = expiresIn
