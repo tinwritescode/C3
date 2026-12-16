@@ -88,6 +88,7 @@ export default defineConfig({
         {
           label: 'Engineering Guides',
           items: [
+            { label: 'OIDC (Google) & Passwordless Auth', slug: 'guides/oidc-and-passwordless-auth' },
             { label: 'Adding a New API / Service', slug: 'guides/adding-a-new-service' },
             { label: 'API Reliability & Edge Cases', slug: 'guides/api-reliability-patterns' },
             { label: 'API Response & Pagination', slug: 'guides/api-response-standards' },

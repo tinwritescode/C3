@@ -8,7 +8,20 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
 )
+
+type AuthChallenge struct {
+	ID             uuid.UUID
+	Email          string
+	OtpHash        string
+	MagicTokenHash string
+	Attempts       int32
+	MaxAttempts    int32
+	ExpiresAt      time.Time
+	ConsumedAt     pgtype.Timestamptz
+	CreatedAt      time.Time
+}
 
 type IdempotencyKey struct {
 	PrincipalID     string
@@ -33,4 +46,54 @@ type Note struct {
 	Version   int32
 	UpdatedAt time.Time
 	OwnerID   string
+}
+
+type OidcAuthState struct {
+	StateHash          string
+	Provider           string
+	BrowserBindingHash string
+	Nonce              string
+	PkceVerifier       string
+	RedirectTo         string
+	ExpiresAt          time.Time
+	CreatedAt          time.Time
+}
+
+type OidcExchangeCode struct {
+	CodeHash           string
+	UserID             uuid.UUID
+	BrowserBindingHash string
+	ExpiresAt          time.Time
+	CreatedAt          time.Time
+}
+
+type RefreshToken struct {
+	ID           uuid.UUID
+	FamilyID     uuid.UUID
+	UserID       uuid.UUID
+	TokenHash    string
+	ExpiresAt    time.Time
+	RevokedAt    pgtype.Timestamptz
+	ReplacedByID pgtype.UUID
+	CreatedAt    time.Time
+}
+
+type User struct {
+	ID              uuid.UUID
+	Email           string
+	DisplayName     string
+	Role            string
+	EmailVerifiedAt pgtype.Timestamptz
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
+}
+
+type UserIdentity struct {
+	ID              uuid.UUID
+	UserID          uuid.UUID
+	Provider        string
+	Issuer          string
+	ProviderSubject string
+	Email           string
+	CreatedAt       time.Time
 }

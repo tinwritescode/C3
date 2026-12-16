@@ -45,12 +45,20 @@ func New(cfg config.Config, log *zap.Logger) *Server {
 	e := echo.New()
 	e.HideBanner = true
 	e.HidePort = true
+	if cfg.TrustProxyHeaders {
+		// Trust X-Forwarded-For from reverse proxies (e.g., Railway edge) so clients
+		// do not share one IP rate-limit bucket behind the proxy.
+		e.IPExtractor = echo.ExtractIPFromXFFHeader()
+	} else {
+		e.IPExtractor = echo.ExtractIPDirect()
+	}
 	e.HTTPErrorHandler = NewErrorHandler(log)
 
 	// Cross-cutting concerns wired once via Echo's well-maintained middleware.
+	// Log URIPath (never raw query string) so OIDC ?code=&state= never leak into logs.
 	e.Use(echomw.RequestID())
 	e.Use(echomw.RequestLoggerWithConfig(echomw.RequestLoggerConfig{
-		LogURI:       true,
+		LogURIPath:   true,
 		LogStatus:    true,
 		LogMethod:    true,
 		LogLatency:   true,
@@ -60,7 +68,7 @@ func New(cfg config.Config, log *zap.Logger) *Server {
 		LogValuesFunc: func(_ echo.Context, v echomw.RequestLoggerValues) error {
 			fields := []zap.Field{
 				zap.String("method", v.Method),
-				zap.String("uri", v.URI),
+				zap.String("path", v.URIPath),
 				zap.Int("status", v.Status),
 				zap.Duration("latency", v.Latency),
 				zap.String("request_id", v.RequestID),
@@ -77,7 +85,7 @@ func New(cfg config.Config, log *zap.Logger) *Server {
 		LogErrorFunc: func(c echo.Context, err error, stack []byte) error {
 			log.Error("panic recovered",
 				zap.String("method", c.Request().Method),
-				zap.String("uri", c.Request().RequestURI),
+				zap.String("path", c.Request().URL.Path),
 				zap.String("request_id", c.Response().Header().Get(echo.HeaderXRequestID)),
 				zap.Error(err),
 				zap.ByteString("stack", stack),
@@ -90,11 +98,19 @@ func New(cfg config.Config, log *zap.Logger) *Server {
 		e.Use(echomw.BodyLimit(cfg.BodyLimit))
 	}
 
+	allowCredentials := len(cfg.CORSAllowOrigins) > 0
+	for _, o := range cfg.CORSAllowOrigins {
+		if strings.TrimSpace(o) == "*" {
+			allowCredentials = false
+			break
+		}
+	}
 	e.Use(echomw.CORSWithConfig(echomw.CORSConfig{
-		AllowOrigins:  cfg.CORSAllowOrigins,
-		AllowMethods:  []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions},
-		AllowHeaders:  []string{echo.HeaderAccept, echo.HeaderAuthorization, echo.HeaderContentType, echo.HeaderXRequestID, "Idempotency-Key", "If-Match"},
-		ExposeHeaders: []string{echo.HeaderXRequestID, "ETag", "Location", "Link", "Retry-After", "X-RateLimit-Limit", "Idempotency-Replayed"},
+		AllowOrigins:     cfg.CORSAllowOrigins,
+		AllowCredentials: allowCredentials,
+		AllowMethods:     []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions},
+		AllowHeaders:     []string{echo.HeaderAccept, echo.HeaderAuthorization, echo.HeaderContentType, echo.HeaderXRequestID, "Idempotency-Key", "If-Match"},
+		ExposeHeaders:    []string{echo.HeaderXRequestID, "ETag", "Location", "Link", "Retry-After", "X-RateLimit-Limit", "Idempotency-Replayed"},
 	}))
 
 	// Edge IP ceiling (4x per-principal allowance so multiple authenticated users
@@ -107,10 +123,19 @@ func New(cfg config.Config, log *zap.Logger) *Server {
 		}))
 	}
 
-	// Stricter rate limit dedicated to credential login endpoint (/api/v1/auth/token).
+	// Stricter IP-scoped rate limit dedicated to credential, OTP, OIDC, exchange, refresh, and logout endpoints
+	// (excludes read-only GET /api/v1/auth/oidc/providers metadata).
 	if cfg.AuthRateLimitRPS > 0 {
 		e.Use(NewRateLimiter(cfg.AuthRateLimitRPS, cfg.AuthRateLimitBurst, func(c echo.Context) bool {
-			return c.Request().URL.Path != "/api/v1/auth/token"
+			p := c.Request().URL.Path
+			if p == "/api/v1/auth/oidc/providers" {
+				return true
+			}
+			return p != "/api/v1/auth/token" &&
+				p != "/api/v1/auth/refresh" &&
+				p != "/api/v1/auth/logout" &&
+				!strings.HasPrefix(p, "/api/v1/auth/passwordless/") &&
+				!strings.HasPrefix(p, "/api/v1/auth/oidc/")
 		}))
 	}
 
