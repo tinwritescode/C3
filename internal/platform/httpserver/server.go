@@ -46,17 +46,13 @@ func New(cfg config.Config, log *zap.Logger) *Server {
 	e.HideBanner = true
 	e.HidePort = true
 	if cfg.TrustProxyHeaders {
-		// Trust X-Forwarded-For / X-Forwarded-Proto from reverse proxies (e.g., Railway edge,
-		// which may connect over RFC 6598 100.64.0.0/10 CGNAT addresses) so rate-limit buckets
-		// and HTTPS HSTS headers work accurately behind the proxy.
-		_, anyIPv4, _ := net.ParseCIDR("0.0.0.0/0")
-		_, anyIPv6, _ := net.ParseCIDR("::/0")
-		trustAllProxies := []echo.TrustOption{
-			echo.TrustIPRange(anyIPv4),
-			echo.TrustIPRange(anyIPv6),
-		}
-		e.IPExtractor = echo.ExtractIPFromXFFHeader(trustAllProxies...)
-		e.SchemeExtractor = echo.ExtractSchemeFromHeaders(trustAllProxies...)
+		// Trust X-Forwarded-For / X-Forwarded-Proto only from private, loopback, link-local,
+		// and RFC 6598 CGNAT (100.64.0.0/10, used by Railway edge proxies) hops so rightmost
+		// real client IPs cannot be spoofed by client-supplied leftmost XFF entries.
+		_, cgnat, _ := net.ParseCIDR("100.64.0.0/10")
+		proxyTrust := echo.TrustIPRange(cgnat)
+		e.IPExtractor = echo.ExtractIPFromXFFHeader(proxyTrust)
+		e.SchemeExtractor = echo.ExtractSchemeFromHeaders(proxyTrust)
 	} else {
 		e.IPExtractor = echo.ExtractIPDirect()
 		e.SchemeExtractor = echo.ExtractSchemeDirect()
