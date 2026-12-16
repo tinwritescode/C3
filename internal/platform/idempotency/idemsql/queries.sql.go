@@ -15,16 +15,18 @@ UPDATE idempotency_keys
 SET status = 'completed',
     response_code = $3,
     response_body = $4,
-    content_type = $5
+    content_type = $5,
+    response_headers = $6
 WHERE principal_id = $1 AND key = $2
 `
 
 type CompleteIdempotencyKeyParams struct {
-	PrincipalID  string
-	Key          string
-	ResponseCode int32
-	ResponseBody []byte
-	ContentType  string
+	PrincipalID     string
+	Key             string
+	ResponseCode    int32
+	ResponseBody    []byte
+	ContentType     string
+	ResponseHeaders []byte
 }
 
 func (q *Queries) CompleteIdempotencyKey(ctx context.Context, arg CompleteIdempotencyKeyParams) error {
@@ -34,6 +36,7 @@ func (q *Queries) CompleteIdempotencyKey(ctx context.Context, arg CompleteIdempo
 		arg.ResponseCode,
 		arg.ResponseBody,
 		arg.ContentType,
+		arg.ResponseHeaders,
 	)
 	return err
 }
@@ -71,7 +74,7 @@ func (q *Queries) DeleteIdempotencyKey(ctx context.Context, arg DeleteIdempotenc
 
 const getIdempotencyKey = `-- name: GetIdempotencyKey :one
 SELECT principal_id, key, method, path, request_hash, status,
-       response_code, response_body, content_type, created_at, expires_at
+       response_code, response_body, content_type, created_at, expires_at, response_headers
 FROM idempotency_keys
 WHERE principal_id = $1 AND key = $2
 `
@@ -96,6 +99,7 @@ func (q *Queries) GetIdempotencyKey(ctx context.Context, arg GetIdempotencyKeyPa
 		&i.ContentType,
 		&i.CreatedAt,
 		&i.ExpiresAt,
+		&i.ResponseHeaders,
 	)
 	return i, err
 }

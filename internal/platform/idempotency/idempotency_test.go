@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -32,6 +33,7 @@ type createItemInput struct {
 }
 
 type createItemOutput struct {
+	ETag string `header:"ETag"`
 	Body struct {
 		ID   string `json:"id"`
 		Name string `json:"name"`
@@ -59,28 +61,29 @@ func TestIdempotencyMiddlewareReplayConflictAndPayloadMismatch(t *testing.T) {
 		DefaultStatus: http.StatusCreated,
 	}, func(_ context.Context, input *createItemInput) (*createItemOutput, error) {
 		calls.Add(1)
-		resp := &createItemOutput{}
+		resp := &createItemOutput{ETag: `"1"`}
 		resp.Body.ID = uuid.NewString()
 		resp.Body.Name = input.Body.Name
 		return resp, nil
 	})
 
-	key := uuid.NewString()
+	key := strings.Repeat("k", 128) // Max-length 128-char key wrapped in RFC 9651 quotes -> 130 raw chars.
 
-	// 1. First request creates the item (calls = 1).
+	// 1. First request creates the item (calls = 1) and returns strong ETag.
 	req1 := httptest.NewRequest(http.MethodPost, "/items", bytes.NewBufferString(`{"name":"Order #1"}`))
 	req1.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
-	req1.Header.Set(idempotency.HeaderName, key)
+	req1.Header.Set(idempotency.HeaderName, `"`+key+`"`)
 	rec1 := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec1, req1)
 	require.Equal(t, http.StatusCreated, rec1.Code)
 	assert.Empty(t, rec1.Header().Get(idempotency.ReplayedHeader))
+	assert.Equal(t, `"1"`, rec1.Header().Get("ETag"))
 	assert.Equal(t, int32(1), calls.Load())
 
 	var firstBody map[string]any
 	require.NoError(t, json.Unmarshal(rec1.Body.Bytes(), &firstBody))
 
-	// 2. Retried request with same key + same payload replays exact ID without calling handler again.
+	// 2. Retried request replays exact ID AND preserves ETag without re-invoking handler.
 	req2 := httptest.NewRequest(http.MethodPost, "/items", bytes.NewBufferString(`{"name":"Order #1"}`))
 	req2.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 	req2.Header.Set(idempotency.HeaderName, key)
@@ -88,6 +91,7 @@ func TestIdempotencyMiddlewareReplayConflictAndPayloadMismatch(t *testing.T) {
 	srv.Handler().ServeHTTP(rec2, req2)
 	require.Equal(t, http.StatusCreated, rec2.Code)
 	assert.Equal(t, "true", rec2.Header().Get(idempotency.ReplayedHeader))
+	assert.Equal(t, `"1"`, rec2.Header().Get("ETag"))
 	assert.Equal(t, int32(1), calls.Load())
 
 	var secondBody map[string]any
@@ -103,15 +107,9 @@ func TestIdempotencyMiddlewareReplayConflictAndPayloadMismatch(t *testing.T) {
 	require.Equal(t, http.StatusUnprocessableEntity, rec3.Code)
 	assert.Equal(t, int32(1), calls.Load())
 
-	// 4. Pre-claimed in-progress key with identical payload -> 409 Conflict.
+	// 4. Concurrent in-flight request with identical key + payload -> 409 Conflict.
 	inFlightKey := uuid.NewString()
 	payload := `{"name":"InFlight"}`
-	// Claim directly through store using same hash by forcing a live in-progress record.
-	req4Probe := httptest.NewRequest(http.MethodPost, "/items", bytes.NewBufferString(payload))
-	req4Probe.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
-	req4Probe.Header.Set(idempotency.HeaderName, inFlightKey)
-
-	// Simulate in-flight by blocking inside a second route or pre-claiming with matching hash:
 	blockCh := make(chan struct{})
 	startedCh := make(chan struct{})
 	huma.Register(group, huma.Operation{
@@ -122,7 +120,7 @@ func TestIdempotencyMiddlewareReplayConflictAndPayloadMismatch(t *testing.T) {
 	}, func(_ context.Context, input *createItemInput) (*createItemOutput, error) {
 		close(startedCh)
 		<-blockCh
-		resp := &createItemOutput{}
+		resp := &createItemOutput{ETag: `"1"`}
 		resp.Body.ID = "slow-1"
 		resp.Body.Name = input.Body.Name
 		return resp, nil
@@ -148,6 +146,36 @@ func TestIdempotencyMiddlewareReplayConflictAndPayloadMismatch(t *testing.T) {
 
 	close(blockCh)
 	require.Equal(t, http.StatusCreated, <-doneCh)
+
+	// 5. Oversized streaming body with Idempotency-Key -> 413 Request Entity Too Large (not 400).
+	tinyCfg := config.Config{
+		AppEnv:           "development",
+		BodyLimit:        "32B",
+		CORSAllowOrigins: []string{"*"},
+		RequestTimeout:   5 * time.Second,
+	}
+	tinySrv := httpserver.New(tinyCfg, zap.NewNop())
+	tinyGroup := huma.NewGroup(tinySrv.API(), "/items")
+	tinyGroup.UseMiddleware(idempotency.Middleware(tinySrv.API(), idempotency.NewMemoryStore(), time.Hour, zap.NewNop()))
+	huma.Register(tinyGroup, huma.Operation{
+		OperationID:   "create-tiny-item",
+		Method:        http.MethodPost,
+		Path:          "",
+		DefaultStatus: http.StatusCreated,
+	}, func(_ context.Context, input *createItemInput) (*createItemOutput, error) {
+		resp := &createItemOutput{ETag: `"1"`}
+		resp.Body.ID = uuid.NewString()
+		resp.Body.Name = input.Body.Name
+		return resp, nil
+	})
+	bigPayload := `{"name":"` + strings.Repeat("x", 128) + `"}`
+	bigReq := httptest.NewRequest(http.MethodPost, "/items", bytes.NewBufferString(bigPayload))
+	bigReq.ContentLength = -1 // Simulate chunked encoding so BodyLimit triggers during io.ReadAll in middleware.
+	bigReq.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	bigReq.Header.Set(idempotency.HeaderName, "oversized-key-1")
+	bigRec := httptest.NewRecorder()
+	tinySrv.Handler().ServeHTTP(bigRec, bigReq)
+	require.Equal(t, http.StatusRequestEntityTooLarge, bigRec.Code)
 }
 
 func TestPostgresStoreIntegration(t *testing.T) {
@@ -160,7 +188,7 @@ func TestPostgresStoreIntegration(t *testing.T) {
 	cfg := config.Config{
 		DatabaseURL:       dbURL,
 		DBMaxConns:        5,
-		DBMinConns:        1,
+		DBMinConns:        0,
 		DBMaxConnLifetime: 5 * time.Minute,
 		DBMaxConnIdleTime: 1 * time.Minute,
 		DBConnectTimeout:  5 * time.Second,
@@ -192,7 +220,12 @@ func TestPostgresStoreIntegration(t *testing.T) {
 	require.NotNil(t, res2.Existing)
 	assert.Equal(t, idempotency.StatusInProgress, res2.Existing.Status)
 
-	require.NoError(t, store.Complete(ctx, "demo", key, http.StatusCreated, []byte(`{"id":"1"}`), "application/json"))
+	require.NoError(t, store.Complete(ctx, "demo", key, idempotency.StoredResponse{
+		StatusCode:  http.StatusCreated,
+		Body:        []byte(`{"id":"1"}`),
+		ContentType: "application/json",
+		Headers:     map[string]string{"ETag": `"1"`},
+	}))
 
 	res3, err := store.Claim(ctx, rec)
 	require.NoError(t, err)
@@ -200,6 +233,7 @@ func TestPostgresStoreIntegration(t *testing.T) {
 	assert.Equal(t, idempotency.StatusCompleted, res3.Existing.Status)
 	assert.Equal(t, http.StatusCreated, res3.Existing.ResponseCode)
 	assert.Equal(t, `{"id":"1"}`, string(res3.Existing.ResponseBody))
+	assert.Equal(t, `"1"`, res3.Existing.ResponseHeaders["ETag"])
 
 	require.NoError(t, store.Release(ctx, "demo", key))
 }

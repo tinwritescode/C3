@@ -12,6 +12,11 @@ import (
 var (
 	// Matches destructive DROP TABLE or DROP COLUMN statements in forward SQL migrations.
 	destructiveDropPattern = regexp.MustCompile(`(?i)\bDROP\s+(TABLE|COLUMN)\b`)
+	// Matches PostgreSQL's optional-COLUMN syntax in single- or multi-action ALTER TABLE statements:
+	//   ALTER TABLE <tbl> DROP [IF EXISTS] <ident>
+	//   ALTER TABLE <tbl> ADD COLUMN ..., DROP [IF EXISTS] <ident>
+	alterTableStmtPattern     = regexp.MustCompile(`(?is)\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?[\w."]+[^;]*`)
+	alterDropShorthandPattern = regexp.MustCompile(`(?i)(?:\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?[\w."]+\s+|,\s*)DROP\s+(?:IF\s+EXISTS\s+)?("?[\w.]+"?)`)
 	// Required confirmation marker proving two-phase Deprecate-before-Drop was followed:
 	//   -- safe-drop: deprecated-in=00002 confirmed-unused-in-all-envs
 	safeDropMarkerPattern = regexp.MustCompile(`(?m)^--\s*safe-drop:\s*deprecated-in=(\d+)\s+confirmed-unused-in-all-envs\s*$`)
@@ -54,7 +59,7 @@ func ValidateMigrations(fsys fs.FS) error {
 		upSQL := extractGooseUpSection(string(raw))
 		upWithoutComments := stripSQLComments(upSQL)
 
-		if !destructiveDropPattern.MatchString(upWithoutComments) {
+		if !hasDestructiveDrop(upWithoutComments) {
 			continue
 		}
 
@@ -111,14 +116,72 @@ func extractGooseUpSection(sql string) string {
 	return strings.Join(out, "\n")
 }
 
-func stripSQLComments(sql string) string {
-	lines := strings.Split(sql, "\n")
-	var out []string
-	for _, line := range lines {
-		if idx := strings.Index(line, "--"); idx >= 0 {
-			line = line[:idx]
-		}
-		out = append(out, line)
+func hasDestructiveDrop(sql string) bool {
+	if destructiveDropPattern.MatchString(sql) {
+		return true
 	}
-	return strings.Join(out, "\n")
+	for _, stmt := range alterTableStmtPattern.FindAllString(sql, -1) {
+		for _, m := range alterDropShorthandPattern.FindAllStringSubmatch(stmt, -1) {
+			if len(m) < 2 {
+				continue
+			}
+			kw := strings.ToUpper(strings.Trim(m[1], `"`))
+			switch kw {
+			case "CONSTRAINT", "DEFAULT", "NOT", "IDENTITY", "EXPRESSION":
+				continue
+			default:
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// stripSQLComments removes -- line comments and /* ... */ block comments in a
+// single lexical pass while preserving single-quoted string literals so comment
+// delimiters inside strings or line comments cannot mask subsequent SQL.
+func stripSQLComments(sql string) string {
+	var b strings.Builder
+	b.Grow(len(sql))
+	n := len(sql)
+	for i := 0; i < n; {
+		switch {
+		case sql[i] == '\'':
+			b.WriteByte(sql[i])
+			i++
+			for i < n {
+				b.WriteByte(sql[i])
+				if sql[i] == '\'' {
+					i++
+					if i < n && sql[i] == '\'' {
+						b.WriteByte(sql[i])
+						i++
+						continue
+					}
+					break
+				}
+				i++
+			}
+		case sql[i] == '-' && i+1 < n && sql[i+1] == '-':
+			i += 2
+			for i < n && sql[i] != '\n' {
+				i++
+			}
+		case sql[i] == '/' && i+1 < n && sql[i+1] == '*':
+			b.WriteByte(' ')
+			i += 2
+			for i+1 < n && (sql[i] != '*' || sql[i+1] != '/') {
+				i++
+			}
+			if i+1 < n {
+				i += 2
+			} else {
+				i = n
+			}
+		default:
+			b.WriteByte(sql[i])
+			i++
+		}
+	}
+	return b.String()
 }

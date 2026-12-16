@@ -80,8 +80,8 @@ import { Steps, Aside, Tabs, TabItem, Badge } from '@astrojs/starlight/component
    }
    ```
 
-   <Aside type="tip" title="Zero Auth Imports Inside Feature Slices">
-     In `cmd/api/main.go`, you simply call `protectedAPI := auth.RequireBearerAuth(srv.API(), tokenManager)` and pass `protectedAPI` to `noteHandler.RegisterRoutes(protectedAPI)`. `internal/note` stays completely decoupled from JWT libraries!
+   <Aside type="tip" title="Zero JWT Library Imports Inside Feature Slices">
+     In `cmd/api/main.go`, you simply call `protectedAPI := auth.RequireBearerAuth(srv.API(), tokenManager)` and pass `protectedAPI` to `noteHandler.RegisterRoutes(protectedAPI)`. `note.Handler` only reads the verified caller via `auth.PrincipalFromContext(ctx)`, while `model.go`, `repository.go`, and `service.go` have zero auth or JWT imports!
    </Aside>
 
 3. **Test Live Inside Scalar `/docs`**

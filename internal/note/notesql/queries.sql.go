@@ -10,11 +10,12 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 const createNote = `-- name: CreateNote :exec
-INSERT INTO notes (id, title, body, created_at, version, updated_at)
-VALUES ($1, $2, $3, $4, $5, $6)
+INSERT INTO notes (id, title, body, created_at, version, updated_at, owner_id)
+VALUES ($1, $2, $3, $4, $5, $6, $7)
 `
 
 type CreateNoteParams struct {
@@ -24,6 +25,7 @@ type CreateNoteParams struct {
 	CreatedAt time.Time
 	Version   int32
 	UpdatedAt time.Time
+	OwnerID   string
 }
 
 func (q *Queries) CreateNote(ctx context.Context, arg CreateNoteParams) error {
@@ -34,17 +36,23 @@ func (q *Queries) CreateNote(ctx context.Context, arg CreateNoteParams) error {
 		arg.CreatedAt,
 		arg.Version,
 		arg.UpdatedAt,
+		arg.OwnerID,
 	)
 	return err
 }
 
 const deleteNote = `-- name: DeleteNote :execrows
 DELETE FROM notes
-WHERE id = $1
+WHERE id = $1 AND owner_id = $2
 `
 
-func (q *Queries) DeleteNote(ctx context.Context, id uuid.UUID) (int64, error) {
-	result, err := q.db.Exec(ctx, deleteNote, id)
+type DeleteNoteParams struct {
+	ID      uuid.UUID
+	OwnerID string
+}
+
+func (q *Queries) DeleteNote(ctx context.Context, arg DeleteNoteParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteNote, arg.ID, arg.OwnerID)
 	if err != nil {
 		return 0, err
 	}
@@ -52,13 +60,18 @@ func (q *Queries) DeleteNote(ctx context.Context, id uuid.UUID) (int64, error) {
 }
 
 const getNoteByID = `-- name: GetNoteByID :one
-SELECT id, title, body, created_at, version, updated_at
+SELECT id, title, body, created_at, version, updated_at, owner_id
 FROM notes
-WHERE id = $1
+WHERE id = $1 AND owner_id = $2
 `
 
-func (q *Queries) GetNoteByID(ctx context.Context, id uuid.UUID) (Note, error) {
-	row := q.db.QueryRow(ctx, getNoteByID, id)
+type GetNoteByIDParams struct {
+	ID      uuid.UUID
+	OwnerID string
+}
+
+func (q *Queries) GetNoteByID(ctx context.Context, arg GetNoteByIDParams) (Note, error) {
+	row := q.db.QueryRow(ctx, getNoteByID, arg.ID, arg.OwnerID)
 	var i Note
 	err := row.Scan(
 		&i.ID,
@@ -67,26 +80,34 @@ func (q *Queries) GetNoteByID(ctx context.Context, id uuid.UUID) (Note, error) {
 		&i.CreatedAt,
 		&i.Version,
 		&i.UpdatedAt,
+		&i.OwnerID,
 	)
 	return i, err
 }
 
 const listNotesAfterCursor = `-- name: ListNotesAfterCursor :many
-SELECT id, title, body, created_at, version, updated_at
+SELECT id, title, body, created_at, version, updated_at, owner_id
 FROM notes
-WHERE (created_at, id) > ($1::timestamptz, $2::uuid)
+WHERE owner_id = $1
+  AND (created_at, id) > ($2::timestamptz, $3::uuid)
 ORDER BY created_at ASC, id ASC
-LIMIT $3
+LIMIT $4
 `
 
 type ListNotesAfterCursorParams struct {
+	OwnerID         string
 	CursorCreatedAt time.Time
 	CursorID        uuid.UUID
 	PageLimit       int32
 }
 
 func (q *Queries) ListNotesAfterCursor(ctx context.Context, arg ListNotesAfterCursorParams) ([]Note, error) {
-	rows, err := q.db.Query(ctx, listNotesAfterCursor, arg.CursorCreatedAt, arg.CursorID, arg.PageLimit)
+	rows, err := q.db.Query(ctx, listNotesAfterCursor,
+		arg.OwnerID,
+		arg.CursorCreatedAt,
+		arg.CursorID,
+		arg.PageLimit,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -101,6 +122,7 @@ func (q *Queries) ListNotesAfterCursor(ctx context.Context, arg ListNotesAfterCu
 			&i.CreatedAt,
 			&i.Version,
 			&i.UpdatedAt,
+			&i.OwnerID,
 		); err != nil {
 			return nil, err
 		}
@@ -113,14 +135,20 @@ func (q *Queries) ListNotesAfterCursor(ctx context.Context, arg ListNotesAfterCu
 }
 
 const listNotesFirstPage = `-- name: ListNotesFirstPage :many
-SELECT id, title, body, created_at, version, updated_at
+SELECT id, title, body, created_at, version, updated_at, owner_id
 FROM notes
+WHERE owner_id = $1
 ORDER BY created_at ASC, id ASC
-LIMIT $1
+LIMIT $2
 `
 
-func (q *Queries) ListNotesFirstPage(ctx context.Context, pageLimit int32) ([]Note, error) {
-	rows, err := q.db.Query(ctx, listNotesFirstPage, pageLimit)
+type ListNotesFirstPageParams struct {
+	OwnerID   string
+	PageLimit int32
+}
+
+func (q *Queries) ListNotesFirstPage(ctx context.Context, arg ListNotesFirstPageParams) ([]Note, error) {
+	rows, err := q.db.Query(ctx, listNotesFirstPage, arg.OwnerID, arg.PageLimit)
 	if err != nil {
 		return nil, err
 	}
@@ -135,6 +163,7 @@ func (q *Queries) ListNotesFirstPage(ctx context.Context, pageLimit int32) ([]No
 			&i.CreatedAt,
 			&i.Version,
 			&i.UpdatedAt,
+			&i.OwnerID,
 		); err != nil {
 			return nil, err
 		}
@@ -146,12 +175,17 @@ func (q *Queries) ListNotesFirstPage(ctx context.Context, pageLimit int32) ([]No
 	return items, nil
 }
 
-const noteExists = `-- name: NoteExists :one
-SELECT EXISTS(SELECT 1 FROM notes WHERE id = $1)
+const noteExistsForOwner = `-- name: NoteExistsForOwner :one
+SELECT EXISTS(SELECT 1 FROM notes WHERE id = $1 AND owner_id = $2)
 `
 
-func (q *Queries) NoteExists(ctx context.Context, id uuid.UUID) (bool, error) {
-	row := q.db.QueryRow(ctx, noteExists, id)
+type NoteExistsForOwnerParams struct {
+	ID      uuid.UUID
+	OwnerID string
+}
+
+func (q *Queries) NoteExistsForOwner(ctx context.Context, arg NoteExistsForOwnerParams) (bool, error) {
+	row := q.db.QueryRow(ctx, noteExistsForOwner, arg.ID, arg.OwnerID)
 	var exists bool
 	err := row.Scan(&exists)
 	return exists, err
@@ -159,20 +193,24 @@ func (q *Queries) NoteExists(ctx context.Context, id uuid.UUID) (bool, error) {
 
 const updateNoteOptimistic = `-- name: UpdateNoteOptimistic :one
 UPDATE notes
-SET title = $1,
-    body = $2,
+SET title = COALESCE($1, title),
+    body = COALESCE($2, body),
     version = version + 1,
     updated_at = $3
-WHERE id = $4 AND version = $5
-RETURNING id, title, body, created_at, version, updated_at
+WHERE id = $4
+  AND owner_id = $5
+  AND ($6::boolean OR version = ANY($7::int[]))
+RETURNING id, title, body, created_at, version, updated_at, owner_id
 `
 
 type UpdateNoteOptimisticParams struct {
-	Title           string
-	Body            string
-	UpdatedAt       time.Time
-	ID              uuid.UUID
-	ExpectedVersion int32
+	Title            pgtype.Text
+	Body             pgtype.Text
+	UpdatedAt        time.Time
+	ID               uuid.UUID
+	OwnerID          string
+	MatchAny         bool
+	ExpectedVersions []int32
 }
 
 func (q *Queries) UpdateNoteOptimistic(ctx context.Context, arg UpdateNoteOptimisticParams) (Note, error) {
@@ -181,7 +219,9 @@ func (q *Queries) UpdateNoteOptimistic(ctx context.Context, arg UpdateNoteOptimi
 		arg.Body,
 		arg.UpdatedAt,
 		arg.ID,
-		arg.ExpectedVersion,
+		arg.OwnerID,
+		arg.MatchAny,
+		arg.ExpectedVersions,
 	)
 	var i Note
 	err := row.Scan(
@@ -191,6 +231,7 @@ func (q *Queries) UpdateNoteOptimistic(ctx context.Context, arg UpdateNoteOptimi
 		&i.CreatedAt,
 		&i.Version,
 		&i.UpdatedAt,
+		&i.OwnerID,
 	)
 	return i, err
 }

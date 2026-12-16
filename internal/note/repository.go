@@ -2,6 +2,7 @@ package note
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -9,15 +10,14 @@ import (
 	"github.com/google/uuid"
 )
 
-// Repository defines the persistence seam owned by the note domain.
-// Swap MemoryRepository for a PostgreSQL adapter (e.g., pgx/sqlc or GORM)
-// without editing a single line of Service or Handler.
+// Repository defines the owner-scoped persistence seam owned by the note domain.
+// Swap MemoryRepository for PostgresRepository without editing Service or Handler.
 type Repository interface {
 	Create(ctx context.Context, n Note) error
-	GetByID(ctx context.Context, id uuid.UUID) (Note, error)
+	GetByID(ctx context.Context, ownerID string, id uuid.UUID) (Note, error)
 	List(ctx context.Context, query ListQuery) ([]Note, error)
 	Update(ctx context.Context, input UpdateInput, updatedAt time.Time) (Note, error)
-	Delete(ctx context.Context, id uuid.UUID) error
+	Delete(ctx context.Context, ownerID string, id uuid.UUID) error
 }
 
 // MemoryRepository is a thread-safe in-memory adapter for Repository.
@@ -45,8 +45,8 @@ func (r *MemoryRepository) Create(ctx context.Context, n Note) error {
 	return nil
 }
 
-// GetByID returns a note by UUID or ErrNotFound.
-func (r *MemoryRepository) GetByID(ctx context.Context, id uuid.UUID) (Note, error) {
+// GetByID returns a note owned by ownerID, or ErrNotFound.
+func (r *MemoryRepository) GetByID(ctx context.Context, ownerID string, id uuid.UUID) (Note, error) {
 	if err := ctx.Err(); err != nil {
 		return Note{}, err
 	}
@@ -54,13 +54,13 @@ func (r *MemoryRepository) GetByID(ctx context.Context, id uuid.UUID) (Note, err
 	defer r.mu.RUnlock()
 
 	n, ok := r.items[id]
-	if !ok {
+	if !ok || n.OwnerID != ownerID {
 		return Note{}, ErrNotFound
 	}
 	return n, nil
 }
 
-// List returns notes ordered by (created_at, id) matching the keyset cursor and fetch limit.
+// List returns notes owned by query.OwnerID ordered by (created_at, id).
 func (r *MemoryRepository) List(ctx context.Context, query ListQuery) ([]Note, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -70,6 +70,9 @@ func (r *MemoryRepository) List(ctx context.Context, query ListQuery) ([]Note, e
 
 	all := make([]Note, 0, len(r.items))
 	for _, n := range r.items {
+		if n.OwnerID != query.OwnerID {
+			continue
+		}
 		if query.After != nil {
 			if n.CreatedAt.Before(query.After.CreatedAt) {
 				continue
@@ -93,7 +96,7 @@ func (r *MemoryRepository) List(ctx context.Context, query ListQuery) ([]Note, e
 	return all, nil
 }
 
-// Update applies an optimistic-locked update, returning ErrConflict on stale version.
+// Update applies a partial, optimistic-locked update scoped to input.OwnerID.
 func (r *MemoryRepository) Update(ctx context.Context, input UpdateInput, updatedAt time.Time) (Note, error) {
 	if err := ctx.Err(); err != nil {
 		return Note{}, err
@@ -102,30 +105,35 @@ func (r *MemoryRepository) Update(ctx context.Context, input UpdateInput, update
 	defer r.mu.Unlock()
 
 	existing, ok := r.items[input.ID]
-	if !ok {
+	if !ok || existing.OwnerID != input.OwnerID {
 		return Note{}, ErrNotFound
 	}
-	if existing.Version != input.Version {
+	if !input.MatchAnyVersion && !slices.Contains(input.ExpectedVersions, existing.Version) {
 		return Note{}, ErrConflict
 	}
 
-	existing.Title = input.Title
-	existing.Body = input.Body
+	if input.Title != nil {
+		existing.Title = *input.Title
+	}
+	if input.Body != nil {
+		existing.Body = *input.Body
+	}
 	existing.Version++
 	existing.UpdatedAt = updatedAt
 	r.items[input.ID] = existing
 	return existing, nil
 }
 
-// Delete removes a note by UUID or returns ErrNotFound.
-func (r *MemoryRepository) Delete(ctx context.Context, id uuid.UUID) error {
+// Delete removes a note owned by ownerID or returns ErrNotFound.
+func (r *MemoryRepository) Delete(ctx context.Context, ownerID string, id uuid.UUID) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if _, ok := r.items[id]; !ok {
+	n, ok := r.items[id]
+	if !ok || n.OwnerID != ownerID {
 		return ErrNotFound
 	}
 	delete(r.items, id)

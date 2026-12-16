@@ -69,11 +69,17 @@ func run() error {
 
 	// 4. Build Echo v4 + Huma v2 (OpenAPI 3.1 + Scalar UI + BearerAuth) server.
 	srv := httpserver.New(cfg, log)
-	auth.RegisterRoutes(srv.API(), tokenManager, cfg)
+	auth.RegisterRoutes(srv.API(), tokenManager, auth.DemoCredentials{
+		Username: cfg.AuthDemoUsername,
+		Password: cfg.AuthDemoPassword,
+	}, log.Named("auth"))
 
 	// 5. Wire protected vertical feature slice: PostgresRepository (sqlc) -> Service -> Handler,
-	//    with PostgreSQL-backed Idempotency-Key deduplication on POST mutations.
+	//    with verified per-principal rate limiting and PostgreSQL-backed Idempotency-Key deduplication.
 	protectedAPI := auth.RequireBearerAuth(srv.API(), tokenManager)
+	if cfg.RateLimitRPS > 0 {
+		protectedAPI.UseMiddleware(httpserver.NewPrincipalRateLimiter(srv.API(), cfg.RateLimitRPS, cfg.RateLimitBurst))
+	}
 	idempotencyStore := idempotency.NewPostgresStore(pool)
 	protectedAPI.UseMiddleware(idempotency.Middleware(srv.API(), idempotencyStore, cfg.IdempotencyTTL, log.Named("idempotency")))
 

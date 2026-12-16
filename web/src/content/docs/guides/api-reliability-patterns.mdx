@@ -21,7 +21,7 @@ This guide catalogs the **10 essential production API edge cases** every enginee
 | **Idempotency** | **`draft-ietf-httpapi-idempotency-key-header`** + **RFC 9651** (`Idempotency-Key`, `409` in-flight, `422` payload mismatch) | `internal/platform/idempotency` backed by `sqlc` + `pgx/v5` |
 | **Optimistic Concurrency** | **RFC 9110 §8.8.3 / §13.1.1** (`ETag` + `If-Match` → `412`) + **RFC 6585** (`428 Precondition Required`) | `PATCH /api/v1/notes/{id}` (`UpdateNoteOptimistic` via `sqlc`) |
 | **Pagination & Linking** | **Google AIP-158** / Stripe Keyset Cursor + **RFC 8288** (`Link: <...>; rel="next"`) | `internal/platform/pagination` + composite B-tree index |
-| **Rate Limiting** | **RFC 9110 §10.2.3** (`429 Too Many Requests` + `Retry-After`) | `labstack/echo/v4/middleware.RateLimiter` + `golang.org/x/time/rate` |
+| **Rate Limiting** | **RFC 6585 §4** (`429 Too Many Requests`) + **RFC 9110 §10.2.3** (`Retry-After`) | `labstack/echo/v4/middleware.RateLimiter` + `golang.org/x/time/rate` |
 | **Migrations & SQL** | Expand–Contract (Deprecate-before-Drop) | `pressly/goose/v3` (advisory lock) + `sqlc` + `pgx/v5` |
 | **Structured Logging & Config** | 12-Factor App Env Config + JSON Logging | `go.uber.org/zap` + `caarlos0/env/v11` |
 
@@ -79,14 +79,20 @@ Content-Type: application/json
 
 ```sql title="Optimistic concurrency check in SQL (internal/note/sql/queries.sql)"
 UPDATE notes
-SET title = $1, body = $2, version = version + 1, updated_at = NOW()
-WHERE id = $3 AND version = $4
-RETURNING id, title, body, created_at, version, updated_at;
+SET title = COALESCE(sqlc.narg(title), title),
+    body = COALESCE(sqlc.narg(body), body),
+    version = version + 1,
+    updated_at = sqlc.arg(updated_at)
+WHERE id = sqlc.arg(id)
+  AND owner_id = sqlc.arg(owner_id)
+  AND (sqlc.arg(match_any)::boolean OR version = ANY(sqlc.arg(expected_versions)::int[]))
+RETURNING id, title, body, created_at, version, updated_at, owner_id;
 ```
 
 - Missing `If-Match` (and no body `version`) → **`428 Precondition Required`** (RFC 6585).
-- Stale or weak `If-Match` (`W/"1"`) → **`412 Precondition Failed`** (RFC 9110 §13.1.1).
+- Stale or weak `If-Match` (`W/"1"`) → **`412 Precondition Failed`** (RFC 9110 §13.1.1); strong lists (`"1", "2"`) and wildcard (`*`) are supported.
 - Fallback body `version` mismatch (without `If-Match`) → **`409 Conflict`**.
+- Omitting `title` or `body` preserves the existing column value via `COALESCE`; sending neither returns **`422 Unprocessable Entity`**.
 
 ---
 
@@ -96,9 +102,10 @@ RETURNING id, title, body, created_at, version, updated_at;
 A buggy client loop, credential-stuffing bot on `POST /api/v1/auth/token`, or noisy tenant floods the API and starves PostgreSQL connection pools for everyone else.
 
 ### The Standard Solution
-- Apply **stricter limits on public/auth endpoints** (e.g., `/api/v1/auth/token`: 10 req/min per IP) and **per-principal limits on authenticated routes**.
-- Return **`429 Too Many Requests`** (RFC 9457 Problem Details) with standard headers: `Retry-After`, `X-RateLimit-Limit`, `X-RateLimit-Remaining`.
-- Use Echo's built-in `middleware.RateLimiter` for single-instance services or Redis token-bucket / sliding-window counters for multi-replica deployments.
+- Apply **strictly IP-scoped limits at the Echo edge** (e.g., `/api/v1/auth/token`: burst `5` at `2 req/s` per `c.RealIP()`, and a 4× NAT IP ceiling for general API traffic) — **never** bucket unauthenticated routes on unverified `Authorization` headers, or attackers can forge random headers to bypass limits.
+- Apply **per-principal limits after JWT verification** (`httpserver.NewPrincipalRateLimiter` keyed by verified `auth.Principal.UserID`) so multiple tokens for the same user share one bucket while distinct users behind a shared NAT IP do not throttle each other.
+- Emit `X-RateLimit-Limit` on evaluated responses and return **`429 Too Many Requests`** (RFC 6585 §4, serialized as RFC 9457 Problem Details) with **`Retry-After`** (RFC 9110 §10.2.3).
+- Use Echo's built-in `middleware.RateLimiter` / `golang.org/x/time/rate` for single-instance services or Redis token-bucket / sliding-window counters for multi-replica deployments.
 
 ---
 

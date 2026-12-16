@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 
+	"github.com/tinwritescode/C3/internal/platform/auth"
 	"github.com/tinwritescode/C3/internal/platform/httpserver"
 	"github.com/tinwritescode/C3/internal/platform/pagination"
 )
@@ -46,7 +48,7 @@ func (h *Handler) RegisterRoutes(api huma.API) {
 		Method:      http.MethodGet,
 		Path:        "",
 		Summary:     "List notes (cursor paginated)",
-		Description: "Returns a cursor-paginated page of notes ordered by creation time. Pass next_cursor as ?cursor=... to fetch the next page.",
+		Description: "Returns a cursor-paginated page of notes owned by the authenticated principal. Pass next_cursor as ?cursor=... to fetch the next page.",
 		Tags:        []string{"Notes"},
 	}, h.list)
 
@@ -55,7 +57,7 @@ func (h *Handler) RegisterRoutes(api huma.API) {
 		Method:        http.MethodPost,
 		Path:          "",
 		Summary:       "Create a note",
-		Description:   "Validates and stores a new note.",
+		Description:   "Validates and stores a new note owned by the authenticated principal. Supports Idempotency-Key deduplication.",
 		Tags:          []string{"Notes"},
 		DefaultStatus: http.StatusCreated,
 	}, h.create)
@@ -65,7 +67,7 @@ func (h *Handler) RegisterRoutes(api huma.API) {
 		Method:      http.MethodGet,
 		Path:        "/{id}",
 		Summary:     "Get a note by ID",
-		Description: "Fetches a single note by its UUID.",
+		Description: "Fetches a single note owned by the authenticated principal.",
 		Tags:        []string{"Notes"},
 	}, h.get)
 
@@ -73,8 +75,8 @@ func (h *Handler) RegisterRoutes(api huma.API) {
 		OperationID: "update-note",
 		Method:      http.MethodPatch,
 		Path:        "/{id}",
-		Summary:     "Update a note (RFC 9110 ETag / If-Match optimistic locking)",
-		Description: "Updates a note conditionally. Send the strong ETag from GET/POST in the RFC 9110 `If-Match` header (returns 412 Precondition Failed on stale ETag) or pass `version` in the body (returns 409 Conflict on stale version).",
+		Summary:     "Partially update a note (RFC 9110 ETag / If-Match optimistic locking)",
+		Description: "Partially updates a note owned by the authenticated principal. Omitted fields keep their current values. Send the strong ETag in `If-Match` (supports `*` and comma-separated lists; returns 412 Precondition Failed on mismatch) or pass `version` in the body (returns 409 Conflict on mismatch).",
 		Tags:        []string{"Notes"},
 	}, h.update)
 
@@ -83,14 +85,15 @@ func (h *Handler) RegisterRoutes(api huma.API) {
 		Method:        http.MethodDelete,
 		Path:          "/{id}",
 		Summary:       "Delete a note",
-		Description:   "Deletes an existing note by its UUID.",
+		Description:   "Deletes an existing note owned by the authenticated principal.",
 		Tags:          []string{"Notes"},
 		DefaultStatus: http.StatusNoContent,
 	}, h.delete)
 }
 
 type createNoteInput struct {
-	IdempotencyKey string `header:"Idempotency-Key" maxLength:"128" example:"9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d" doc:"Optional idempotency key so retried POST requests only create the note once"`
+	// maxLength 130 permits up to 128-char keys wrapped in RFC 9651 double quotes.
+	IdempotencyKey string `header:"Idempotency-Key" maxLength:"130" example:"9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d" doc:"Optional idempotency key (unquoted or RFC 9651 quoted) so retried POST requests only create the note once"`
 	Body           struct {
 		Title string `json:"title" minLength:"1" maxLength:"120" required:"true" example:"Master Go SoC" doc:"Short title of the note"`
 		Body  string `json:"body,omitempty" maxLength:"5000" example:"Use battle-tested libraries behind clean seams." doc:"Optional markdown or text body"`
@@ -98,13 +101,19 @@ type createNoteInput struct {
 }
 
 type updateNoteInput struct {
-	ID      string `path:"id" format:"uuid" example:"550e8400-e29b-41d4-a716-446655440000" doc:"Note UUID"`
-	IfMatch string `header:"If-Match" example:"\"1\"" doc:"RFC 9110 strong ETag matching the current resource version (preferred; returns 412 Precondition Failed on mismatch)"`
+	ID      uuid.UUID `path:"id" format:"uuid" example:"550e8400-e29b-41d4-a716-446655440000" doc:"Note UUID"`
+	IfMatch string    `header:"If-Match" example:"\"1\"" doc:"RFC 9110 strong ETag (e.g. \"1\", \"1\", \"2\", or *) matching the current version (returns 412 Precondition Failed on mismatch)"`
 	Body    struct {
-		Title   string `json:"title" minLength:"1" maxLength:"120" required:"true" example:"Updated Title" doc:"New title for the note"`
-		Body    string `json:"body,omitempty" maxLength:"5000" example:"Updated body content." doc:"New body content"`
-		Version int32  `json:"version,omitempty" minimum:"1" example:"1" doc:"Optional fallback version when If-Match header is not sent (returns 409 Conflict on mismatch)"`
+		Title   *string `json:"title,omitempty" minLength:"1" maxLength:"120" example:"Updated Title" doc:"Optional new title; omit to keep existing title"`
+		Body    *string `json:"body,omitempty" maxLength:"5000" example:"Updated body content." doc:"Optional new body; omit to keep existing body"`
+		Version int32   `json:"version,omitempty" minimum:"1" example:"1" doc:"Optional fallback version when If-Match header is not sent (returns 409 Conflict on mismatch)"`
 	}
+}
+
+type createNoteOutput struct {
+	ETag     string `header:"ETag" example:"\"1\"" doc:"RFC 9110 strong entity-tag representing the current note version"`
+	Location string `header:"Location" example:"/api/v1/notes/550e8400-e29b-41d4-a716-446655440000" doc:"RFC 9110 Location URI of the newly created note"`
+	Body     Note
 }
 
 type noteOutput struct {
@@ -123,25 +132,37 @@ type listNotesOutput struct {
 }
 
 type noteIDInput struct {
-	ID string `path:"id" format:"uuid" example:"550e8400-e29b-41d4-a716-446655440000" doc:"Note UUID"`
+	ID uuid.UUID `path:"id" format:"uuid" example:"550e8400-e29b-41d4-a716-446655440000" doc:"Note UUID"`
 }
 
-func (h *Handler) create(ctx context.Context, input *createNoteInput) (*noteOutput, error) {
+func (h *Handler) create(ctx context.Context, input *createNoteInput) (*createNoteOutput, error) {
+	ownerID, err := requireOwnerID(ctx)
+	if err != nil {
+		return nil, err
+	}
+
 	created, err := h.service.Create(ctx, CreateInput{
-		Title: input.Body.Title,
-		Body:  input.Body.Body,
+		OwnerID: ownerID,
+		Title:   input.Body.Title,
+		Body:    input.Body.Body,
 	})
 	if err != nil {
 		return nil, h.mapDomainError(err)
 	}
-	return &noteOutput{
-		ETag: formatStrongETag(created.Version),
-		Body: created,
+	return &createNoteOutput{
+		ETag:     formatStrongETag(created.Version),
+		Location: "/api/v1/notes/" + created.ID.String(),
+		Body:     created,
 	}, nil
 }
 
 func (h *Handler) list(ctx context.Context, input *listNotesInput) (*listNotesOutput, error) {
-	page, err := h.service.List(ctx, input.Limit, input.Cursor)
+	ownerID, err := requireOwnerID(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	page, err := h.service.List(ctx, ownerID, input.Limit, input.Cursor)
 	if err != nil {
 		return nil, h.mapDomainError(err)
 	}
@@ -156,12 +177,12 @@ func (h *Handler) list(ctx context.Context, input *listNotesInput) (*listNotesOu
 }
 
 func (h *Handler) get(ctx context.Context, input *noteIDInput) (*noteOutput, error) {
-	id, err := uuid.Parse(input.ID)
+	ownerID, err := requireOwnerID(ctx)
 	if err != nil {
-		return nil, huma.Error400BadRequest("id must be a valid UUID")
+		return nil, err
 	}
 
-	n, err := h.service.Get(ctx, id)
+	n, err := h.service.Get(ctx, ownerID, input.ID)
 	if err != nil {
 		return nil, h.mapDomainError(err)
 	}
@@ -172,32 +193,40 @@ func (h *Handler) get(ctx context.Context, input *noteIDInput) (*noteOutput, err
 }
 
 func (h *Handler) update(ctx context.Context, input *updateNoteInput) (*noteOutput, error) {
-	id, err := uuid.Parse(input.ID)
+	ownerID, err := requireOwnerID(ctx)
 	if err != nil {
-		return nil, huma.Error400BadRequest("id must be a valid UUID")
+		return nil, err
 	}
 
 	usedIfMatch := strings.TrimSpace(input.IfMatch) != ""
-	expectedVersion := input.Body.Version
+	var (
+		matchAny         bool
+		expectedVersions []int32
+	)
 	if usedIfMatch {
-		parsedVersion, parseErr := parseStrongETag(input.IfMatch)
+		var parseErr error
+		matchAny, expectedVersions, parseErr = parseIfMatchHeader(input.IfMatch)
 		if parseErr != nil {
 			return nil, huma.Error412PreconditionFailed(parseErr.Error())
 		}
-		if expectedVersion > 0 && expectedVersion != parsedVersion {
+		if input.Body.Version > 0 && !matchAny && !slices.Contains(expectedVersions, input.Body.Version) {
 			return nil, huma.Error400BadRequest("If-Match ETag does not match body version")
 		}
-		expectedVersion = parsedVersion
+	} else if input.Body.Version > 0 {
+		expectedVersions = []int32{input.Body.Version}
 	}
-	if expectedVersion < 1 {
+
+	if !matchAny && len(expectedVersions) == 0 {
 		return nil, huma.Error428PreconditionRequired("If-Match header (or body version) is required for conditional updates")
 	}
 
 	updated, err := h.service.Update(ctx, UpdateInput{
-		ID:      id,
-		Title:   input.Body.Title,
-		Body:    input.Body.Body,
-		Version: expectedVersion,
+		ID:               input.ID,
+		OwnerID:          ownerID,
+		Title:            input.Body.Title,
+		Body:             input.Body.Body,
+		MatchAnyVersion:  matchAny,
+		ExpectedVersions: expectedVersions,
 	})
 	if err != nil {
 		// Per RFC 9110 §13.1.1, a failed If-Match precondition returns 412 Precondition Failed.
@@ -212,37 +241,61 @@ func (h *Handler) update(ctx context.Context, input *updateNoteInput) (*noteOutp
 	}, nil
 }
 
+func (h *Handler) delete(ctx context.Context, input *noteIDInput) (*struct{}, error) {
+	ownerID, err := requireOwnerID(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := h.service.Delete(ctx, ownerID, input.ID); err != nil {
+		return nil, h.mapDomainError(err)
+	}
+	return nil, nil
+}
+
+func requireOwnerID(ctx context.Context) (string, error) {
+	principal, ok := auth.PrincipalFromContext(ctx)
+	if !ok || strings.TrimSpace(principal.UserID) == "" {
+		return "", huma.Error401Unauthorized("missing authenticated principal")
+	}
+	return principal.UserID, nil
+}
+
 func formatStrongETag(version int32) string {
 	return fmt.Sprintf(`"%d"`, version)
 }
 
-// parseStrongETag parses an RFC 9110 §8.8.3 strong entity-tag (`"1"`).
-// Weak ETags (`W/"1"`) are explicitly rejected for If-Match per RFC 9110 §13.1.1.
-func parseStrongETag(raw string) (int32, error) {
-	v := strings.TrimSpace(raw)
-	if strings.HasPrefix(v, "W/") || strings.HasPrefix(v, "w/") {
-		return 0, errors.New("weak ETags are not allowed in If-Match per RFC 9110")
-	}
-	if len(v) < 2 || v[0] != '"' || v[len(v)-1] != '"' {
-		return 0, errors.New(`If-Match must be a quoted strong ETag such as "1"`)
-	}
-	n, err := strconv.ParseInt(v[1:len(v)-1], 10, 32)
-	if err != nil || n < 1 {
-		return 0, errors.New("invalid ETag version in If-Match header")
-	}
-	return int32(n), nil
-}
-
-func (h *Handler) delete(ctx context.Context, input *noteIDInput) (*struct{}, error) {
-	id, err := uuid.Parse(input.ID)
-	if err != nil {
-		return nil, huma.Error400BadRequest("id must be a valid UUID")
+// parseIfMatchHeader parses RFC 9110 §13.1.1 If-Match values:
+//   - `*` matches any existing version (wildcard precondition)
+//   - comma-separated strong ETags such as `"1"` or `"1", "2"`
+//
+// Weak ETags (`W/"1"`) are explicitly rejected per RFC 9110 §13.1.1.
+func parseIfMatchHeader(raw string) (bool, []int32, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "*" {
+		return true, nil, nil
 	}
 
-	if err := h.service.Delete(ctx, id); err != nil {
-		return nil, h.mapDomainError(err)
+	parts := strings.Split(trimmed, ",")
+	versions := make([]int32, 0, len(parts))
+	for _, part := range parts {
+		v := strings.TrimSpace(part)
+		if v == "" {
+			return false, nil, errors.New("empty ETag entry in If-Match header")
+		}
+		if strings.HasPrefix(v, "W/") || strings.HasPrefix(v, "w/") {
+			return false, nil, errors.New("weak ETags are not allowed in If-Match per RFC 9110")
+		}
+		if len(v) < 2 || v[0] != '"' || v[len(v)-1] != '"' {
+			return false, nil, errors.New(`If-Match must contain quoted strong ETags such as "1" or *`)
+		}
+		n, err := strconv.ParseInt(v[1:len(v)-1], 10, 32)
+		if err != nil || n < 1 {
+			return false, nil, errors.New("invalid ETag version in If-Match header")
+		}
+		versions = append(versions, int32(n))
 	}
-	return nil, nil
+	return false, versions, nil
 }
 
 // mapDomainError is the single place translating domain sentinel errors into
@@ -251,7 +304,7 @@ func (h *Handler) mapDomainError(err error) error {
 	switch {
 	case errors.Is(err, ErrNotFound):
 		return huma.Error404NotFound(err.Error())
-	case errors.Is(err, ErrInvalidTitle), errors.Is(err, ErrInvalidVersion):
+	case errors.Is(err, ErrInvalidTitle), errors.Is(err, ErrInvalidVersion), errors.Is(err, ErrEmptyUpdate):
 		return huma.Error422UnprocessableEntity(err.Error())
 	case errors.Is(err, ErrConflict):
 		return huma.Error409Conflict(err.Error())

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -12,15 +13,21 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/danielgtaylor/huma/v2/adapters/humaecho"
+	"github.com/labstack/echo/v4"
 	"go.uber.org/zap"
 
 	"github.com/tinwritescode/C3/internal/platform/auth"
 )
 
+// replayableHeaders lists response headers captured and replayed alongside the body
+// so replayed responses preserve RFC 9110 ETag / Location / Link semantics.
+var replayableHeaders = []string{"ETag", "Location", "Link"}
+
 // Middleware enforces Idempotency-Key deduplication for POST endpoints on a Huma group:
 //   - Same key + same payload while in-flight -> 409 Conflict
 //   - Same key + different payload            -> 422 Unprocessable Entity
-//   - Same key + same payload after success   -> exact cached status & body + Idempotency-Replayed: true
+//   - Same key + same payload after success   -> exact cached status, headers (incl. ETag),
+//     & body + Idempotency-Replayed: true
 //   - Transient 5xx failure                   -> releases key so client can safely retry
 func Middleware(api huma.API, store Store, ttl time.Duration, log *zap.Logger) func(ctx huma.Context, next func(huma.Context)) {
 	if ttl <= 0 {
@@ -50,6 +57,10 @@ func Middleware(api huma.API, store Store, ttl time.Duration, log *zap.Logger) f
 		req := ec.Request()
 		bodyBytes, err := io.ReadAll(req.Body)
 		if err != nil {
+			if errors.Is(err, echo.ErrStatusRequestEntityTooLarge) {
+				_ = huma.WriteErr(api, ctx, http.StatusRequestEntityTooLarge, "request body exceeds maximum allowed size")
+				return
+			}
 			_ = huma.WriteErr(api, ctx, http.StatusBadRequest, "failed to read request body")
 			return
 		}
@@ -93,6 +104,11 @@ func Middleware(api huma.API, store Store, ttl time.Duration, log *zap.Logger) f
 				ct = "application/json"
 			}
 			ctx.SetHeader("Content-Type", ct)
+			for name, val := range existing.ResponseHeaders {
+				if val != "" {
+					ctx.SetHeader(name, val)
+				}
+			}
 			ctx.SetHeader(ReplayedHeader, "true")
 			ctx.SetStatus(existing.ResponseCode)
 			_, _ = ctx.BodyWriter().Write(existing.ResponseBody)
@@ -129,8 +145,26 @@ func Middleware(api huma.API, store Store, ttl time.Duration, log *zap.Logger) f
 		if contentType == "" {
 			contentType = "application/json"
 		}
-		if err := store.Complete(ctx.Context(), principalID, key, statusCode, capWriter.body.Bytes(), contentType); err != nil {
+		capturedHeaders := make(map[string]string)
+		for _, name := range replayableHeaders {
+			if val := capWriter.Header().Get(name); val != "" {
+				capturedHeaders[name] = val
+			}
+		}
+
+		// Detach request cancellation so a client disconnect after the DB commit
+		// cannot fail Complete and mistakenly release the key for duplicate execution.
+		completeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx.Context()), 3*time.Second)
+		defer cancel()
+		if err := store.Complete(completeCtx, principalID, key, StoredResponse{
+			StatusCode:  statusCode,
+			Body:        capWriter.body.Bytes(),
+			ContentType: contentType,
+			Headers:     capturedHeaders,
+		}); err != nil {
 			log.Error("idempotency complete failed", zap.Error(err))
+			// Do not release a committed non-5xx mutation: keep lock rather than risk duplicate execution.
+			completed = true
 			return
 		}
 		completed = true

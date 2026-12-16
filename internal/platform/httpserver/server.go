@@ -39,6 +39,9 @@ type healthOutput struct {
 //   - Huma v2 OpenAPI 3.1 specs at /openapi.json and /openapi.yaml
 //   - Modern Scalar interactive API reference UI at /docs (no Swagger UI)
 func New(cfg config.Config, log *zap.Logger) *Server {
+	if log == nil {
+		log = zap.NewNop()
+	}
 	e := echo.New()
 	e.HideBanner = true
 	e.HidePort = true
@@ -91,12 +94,14 @@ func New(cfg config.Config, log *zap.Logger) *Server {
 		AllowOrigins:  cfg.CORSAllowOrigins,
 		AllowMethods:  []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions},
 		AllowHeaders:  []string{echo.HeaderAccept, echo.HeaderAuthorization, echo.HeaderContentType, echo.HeaderXRequestID, "Idempotency-Key", "If-Match"},
-		ExposeHeaders: []string{echo.HeaderXRequestID, "ETag", "Link", "Retry-After", "Idempotency-Replayed"},
+		ExposeHeaders: []string{echo.HeaderXRequestID, "ETag", "Location", "Link", "Retry-After", "X-RateLimit-Limit", "Idempotency-Replayed"},
 	}))
 
-	// General API rate limit (skips health & docs endpoints).
+	// Edge IP ceiling (4x per-principal allowance so multiple authenticated users
+	// behind a shared NAT IP do not throttle each other before hitting their own
+	// post-JWT principal bucket, while unauthenticated floods are still capped).
 	if cfg.RateLimitRPS > 0 {
-		e.Use(NewRateLimiter(cfg.RateLimitRPS, cfg.RateLimitBurst, func(c echo.Context) bool {
+		e.Use(NewRateLimiter(cfg.RateLimitRPS*4, cfg.RateLimitBurst*4, func(c echo.Context) bool {
 			p := c.Request().URL.Path
 			return p == "/healthz" || p == "/docs" || strings.HasPrefix(p, "/openapi")
 		}))

@@ -21,7 +21,9 @@ C3 organizes code by **vertical feature slices** (`internal/note/`) plus shared 
     - logger/ Uber Zap factory (dev vs prod)
     - auth/ golang-jwt/v5 + echo-jwt/v4 + RequireBearerAuth
     - database/ pgxpool + goose/v3 advisory locks + Safe-Drop guard
-    - httpserver/ Echo v4 + Huma v2 (OpenAPI 3.1 + Scalar + bearerAuth)
+    - httpserver/ Echo v4 + Huma v2 (OpenAPI 3.1 + Scalar + RateLimiter + RFC 9457)
+    - idempotency/ Idempotency-Key middleware + PostgresStore (sqlc) + MemoryStore
+    - pagination/ Generic CursorPage[T] & OffsetPage[T] + opaque base64url cursor
   - note/ Vertical feature slice (strict layer separation)
     - sql/queries.sql Raw PostgreSQL queries
     - notesql/ sqlc-generated type-safe pgx/v5 code (DO NOT EDIT)
@@ -33,10 +35,12 @@ C3 organizes code by **vertical feature slices** (`internal/note/`) plus shared 
 - migrations/
   - embed.go Embeds *.sql into the Go binary
   - 00001_create_notes.sql Initial schema migration
+  - 00002_add_notes_version_and_idempotency.sql Notes version column & idempotency_keys table
+  - 00003_add_notes_owner_and_idempotency_headers.sql Owner scoping index & replayable response headers
   - DEPRECATED.md Two-phase Deprecate-before-Drop registry
 - web/ This interactive Astro Starlight docs app
 - docker-compose.yml Local PostgreSQL 16 + optional Adminer
-- sqlc.yaml Compiles migrations/ + queries.sql into notesql/
+- sqlc.yaml Compiles migrations/ + SQL queries into notesql/ & idemsql/
 
 </FileTree>
 
@@ -82,7 +86,7 @@ note.Repository  ◄── interface seam owned by domain
   </TabItem>
   <TabItem label="Data & Migrations">
     - **Driver & Pool:** `github.com/jackc/pgx/v5` (`pgxpool`)
-    - **Type-Safe SQL:** `sqlc` (`migrations/` + `queries.sql` → `notesql/`)
+    - **Type-Safe SQL:** `sqlc` (`migrations/` + SQL queries → `notesql/` & `idemsql/`)
     - **Auto Migrations:** `github.com/pressly/goose/v3` + Postgres session advisory lock
   </TabItem>
   <TabItem label="Core Tooling">

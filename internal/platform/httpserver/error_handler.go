@@ -22,6 +22,9 @@ func InternalError(log *zap.Logger, err error) error {
 // unmatched 404 routes, 413 BodyLimit, or recovered panics) using RFC 9457
 // Problem Details format consistent with Huma v2.
 func NewErrorHandler(log *zap.Logger) echo.HTTPErrorHandler {
+	if log == nil {
+		log = zap.NewNop()
+	}
 	return func(err error, c echo.Context) {
 		if err == nil || c.Response().Committed {
 			return
@@ -33,10 +36,12 @@ func NewErrorHandler(log *zap.Logger) echo.HTTPErrorHandler {
 		var echoErr *echo.HTTPError
 		if errors.As(err, &echoErr) {
 			status = echoErr.Code
-			if msg, ok := echoErr.Message.(string); ok {
-				detail = msg
-			} else {
-				detail = http.StatusText(status)
+			if status < http.StatusInternalServerError {
+				if msg, ok := echoErr.Message.(string); ok {
+					detail = msg
+				} else {
+					detail = http.StatusText(status)
+				}
 			}
 		}
 

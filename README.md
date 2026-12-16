@@ -61,9 +61,9 @@ Every API convention in C3 maps directly to an official specification rather tha
 | **API Schema & Docs** | **OpenAPI 3.1.0** | Go struct tags drive validation, schema & **Scalar UI** at `/docs` (zero Swagger comments) |
 | **Authentication** | **RFC 7519** (JWT) + **RFC 6750** (`Bearer`) | `golang-jwt/jwt/v5` + `echo-jwt/v4` + `auth.RequireBearerAuth` (DRY middleware + OpenAPI) |
 | **Idempotency** | **`draft-ietf-httpapi-idempotency-key-header`** + **RFC 9651** | PostgreSQL-backed `Idempotency-Key` (`409` in-flight, `422` payload mismatch, `Idempotency-Replayed: true`) |
-| **Optimistic Concurrency** | **RFC 9110** (`ETag` + `If-Match` → `412`) + **RFC 6585** (`428`) | Strong `ETag` on `GET`/`POST`/`PATCH`, atomic `WHERE id=$1 AND version=$2` in `sqlc` |
-| **Pagination** | **Google AIP-158** / Stripe Keyset + **RFC 8288** (`Link`) | Generic `CursorPage[T]` with `O(1)` `(created_at, id)` index seek + `Link: <...>; rel="next"` |
-| **Rate Limiting** | **RFC 9110 §10.2.3** (`429` + `Retry-After`) | Echo `RateLimiter` (`golang.org/x/time/rate`) with stricter bucket on `/api/v1/auth/token` |
+| **Optimistic Concurrency** | **RFC 9110** (`ETag` + `If-Match` → `412`) + **RFC 6585** (`428`) | Strong `ETag` on `GET`/`POST`/`PATCH` (`Location` on `201`), partial `COALESCE` + owner-scoped `ANY` / `*` `sqlc` update |
+| **Pagination** | **Google AIP-158** / Stripe Keyset + **RFC 8288** (`Link`) | Generic `CursorPage[T]` with `O(1)` `(owner_id, created_at, id)` index seek + `Link: <...>; rel="next"` |
+| **Rate Limiting** | **RFC 6585 §4** (`429`) + **RFC 9110 §10.2.3** (`Retry-After`) | IP-scoped Echo `RateLimiter` (4× NAT ceiling, stricter on `/api/v1/auth/token`) + post-auth verified JWT `PrincipalRateLimiter` |
 | **Schema Evolution** | Expand–Contract (**Deprecate-before-Drop**) | `goose/v3` Postgres session advisory lock + automated `migration_guard.go` CI test |
 
 ---
@@ -95,6 +95,7 @@ C3/
 │   ├── embed.go                       # //go:embed *.sql into the Go binary
 │   ├── 00001_create_notes.sql         # Initial notes table + composite (created_at, id) keyset index
 │   ├── 00002_add_notes_version_and_idempotency.sql
+│   ├── 00003_add_notes_owner_and_idempotency_headers.sql
 │   └── DEPRECATED.md                  # Two-phase Deprecate-before-Drop registry & policy
 ├── cmd/api/main.go                    # Composition Root ONLY (zero business logic or SQL)
 ├── internal/
@@ -192,7 +193,7 @@ curl -i "$BASE/api/v1/notes?limit=10" \
 Run the exact same checks that execute on every pull request in [`.github/workflows/ci.yml`](.github/workflows/ci.yml):
 
 ```bash
-make ci            # Runs go vet, golangci-lint v2, sqlc vet/diff, go test -race, and Starlight docs build
+make ci            # Runs gofmt check, go vet, golangci-lint v2, sqlc vet/diff, go test -race, and Starlight docs build
 
 # Include real PostgreSQL integration tests (migrations + sqlc CRUD + idempotency + optimistic locking)
 TEST_DATABASE_URL="postgres://postgres:postgres@localhost:5432/c3?sslmode=disable" go test -race -cover -v ./...

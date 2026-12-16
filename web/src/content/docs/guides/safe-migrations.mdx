@@ -22,10 +22,10 @@ import { Steps, Aside } from '@astrojs/starlight/components';
    - Delete all Go reads, writes, and `sqlc` queries referencing the obsolete table or column.
    - Add a migration that annotates the object in PostgreSQL **without dropping it**:
 
-   ```sql title="migrations/00002_deprecate_legacy_column.sql"
+   ```sql title="migrations/00004_deprecate_legacy_column.sql"
    -- +goose Up
    COMMENT ON COLUMN notes.legacy_tag IS
-       'DEPRECATED in 00002 (2026-12-15): unused by Go code; safe to drop after Release N is rolled out to all envs.';
+       'DEPRECATED in 00004 (2026-12-15): unused by Go code; safe to drop after Release N is rolled out to all envs.';
 
    -- +goose Down
    COMMENT ON COLUMN notes.legacy_tag IS NULL;
@@ -41,9 +41,9 @@ import { Steps, Aside } from '@astrojs/starlight/components';
 
    Add a dedicated cleanup migration referencing the earlier deprecation version:
 
-   ```sql title="migrations/00003_drop_legacy_column.sql"
+   ```sql title="migrations/00005_drop_legacy_column.sql"
    -- +goose Up
-   -- safe-drop: deprecated-in=00002 confirmed-unused-in-all-envs
+   -- safe-drop: deprecated-in=00004 confirmed-unused-in-all-envs
    ALTER TABLE notes DROP COLUMN IF EXISTS legacy_tag;
 
    -- +goose Down

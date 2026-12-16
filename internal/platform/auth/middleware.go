@@ -5,24 +5,22 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/danielgtaylor/huma/v2/adapters/humaecho"
-	"github.com/golang-jwt/jwt/v5"
 	echojwt "github.com/labstack/echo-jwt/v4"
 	"github.com/labstack/echo/v4"
 )
 
-const echoUserContextKey = "user"
+const (
+	echoUserContextKey    = "user"
+	wwwAuthenticateHeader = `Bearer realm="c3-api"`
+	unauthorizedDetail    = "missing or invalid bearer token"
+)
 
 // NewEchoJWTMiddleware configures github.com/labstack/echo-jwt/v4 to validate
-// Authorization: Bearer <token> headers using TokenManager and attach the verified
-// Principal to the request's standard context.Context.
+// Authorization: Bearer <token> headers using TokenManager.Parse and attach the
+// verified Principal to the request's standard context.Context.
 func NewEchoJWTMiddleware(tm *TokenManager) echo.MiddlewareFunc {
 	return echojwt.WithConfig(echojwt.Config{
-		ContextKey:    echoUserContextKey,
-		SigningKey:    tm.SigningKey(),
-		SigningMethod: jwt.SigningMethodHS256.Alg(),
-		NewClaimsFunc: func(_ echo.Context) jwt.Claims {
-			return &Claims{}
-		},
+		ContextKey: echoUserContextKey,
 		ParseTokenFunc: func(_ echo.Context, rawToken string) (any, error) {
 			return tm.Parse(rawToken)
 		},
@@ -38,8 +36,8 @@ func NewEchoJWTMiddleware(tm *TokenManager) echo.MiddlewareFunc {
 			c.SetRequest(c.Request().WithContext(ctx))
 		},
 		ErrorHandler: func(c echo.Context, _ error) error {
-			c.Response().Header().Set("WWW-Authenticate", `Bearer realm="c3-api"`)
-			return echo.NewHTTPError(http.StatusUnauthorized, "missing or invalid bearer token")
+			c.Response().Header().Set("WWW-Authenticate", wwwAuthenticateHeader)
+			return echo.NewHTTPError(http.StatusUnauthorized, unauthorizedDetail)
 		},
 	})
 }
@@ -71,8 +69,8 @@ func RequireBearerAuth(api huma.API, tm *TokenManager, prefixes ...string) *huma
 			return nil
 		})
 		if err := handler(ec); err != nil || !authorized {
-			ctx.SetHeader("WWW-Authenticate", `Bearer realm="c3-api"`)
-			_ = huma.WriteErr(api, ctx, http.StatusUnauthorized, "missing or invalid bearer token")
+			ctx.SetHeader("WWW-Authenticate", wwwAuthenticateHeader)
+			_ = huma.WriteErr(api, ctx, http.StatusUnauthorized, unauthorizedDetail)
 			return
 		}
 

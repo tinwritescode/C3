@@ -84,7 +84,7 @@ jobs:
           cache: true
 
       - name: Run migration Safe-Drop guard explicitly
-        run: go test -v -run TestValidateMigrationsSafeDropGuard ./internal/platform/database
+        run: go test -v -run 'Test(RepoMigrationsFollowSafeDropPolicy|ValidateMigrationsSafeDropGuard)' ./internal/platform/database
 
       - name: Run full test suite with -race against PostgreSQL 16
         env:

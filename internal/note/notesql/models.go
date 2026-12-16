@@ -11,17 +11,18 @@ import (
 )
 
 type IdempotencyKey struct {
-	PrincipalID  string
-	Key          string
-	Method       string
-	Path         string
-	RequestHash  string
-	Status       string
-	ResponseCode int32
-	ResponseBody []byte
-	ContentType  string
-	CreatedAt    time.Time
-	ExpiresAt    time.Time
+	PrincipalID     string
+	Key             string
+	Method          string
+	Path            string
+	RequestHash     string
+	Status          string
+	ResponseCode    int32
+	ResponseBody    []byte
+	ContentType     string
+	CreatedAt       time.Time
+	ExpiresAt       time.Time
+	ResponseHeaders []byte
 }
 
 type Note struct {
@@ -31,4 +32,5 @@ type Note struct {
 	CreatedAt time.Time
 	Version   int32
 	UpdatedAt time.Time
+	OwnerID   string
 }

@@ -42,6 +42,52 @@ func TestValidateMigrationsSafeDropGuard(t *testing.T) {
 		require.Error(t, err)
 	})
 
+	t.Run("rejects PostgreSQL shorthand ALTER TABLE DROP col without COLUMN keyword", func(t *testing.T) {
+		fsys := fstest.MapFS{
+			"00001_create_notes.sql": &fstest.MapFile{
+				Data: []byte("-- +goose Up\nCREATE TABLE notes (id INT, legacy_col TEXT);\n"),
+			},
+			"00002_drop_col_short.sql": &fstest.MapFile{
+				Data: []byte("-- +goose Up\nALTER TABLE notes DROP legacy_col;\n"),
+			},
+		}
+		err := database.ValidateMigrations(fsys)
+		require.Error(t, err)
+	})
+
+	t.Run("rejects multi-action ALTER TABLE shorthand DROP without COLUMN keyword", func(t *testing.T) {
+		fsys := fstest.MapFS{
+			"00001_create_notes.sql": &fstest.MapFile{
+				Data: []byte("-- +goose Up\nCREATE TABLE notes (id INT, legacy_col TEXT);\n"),
+			},
+			"00002_multi_drop.sql": &fstest.MapFile{
+				Data: []byte("-- +goose Up\nALTER TABLE notes ADD COLUMN tag TEXT, DROP legacy_col;\n"),
+			},
+		}
+		require.Error(t, database.ValidateMigrations(fsys))
+	})
+
+	t.Run("does not let block-comment delimiters inside line comments mask DROP TABLE", func(t *testing.T) {
+		fsys := fstest.MapFS{
+			"00001_create_notes.sql": &fstest.MapFile{
+				Data: []byte("-- +goose Up\nCREATE TABLE notes (id INT);\n"),
+			},
+			"00002_tricky_comments.sql": &fstest.MapFile{
+				Data: []byte("-- +goose Up\n-- note /*\nDROP TABLE notes;\n-- end */\n"),
+			},
+		}
+		require.Error(t, database.ValidateMigrations(fsys))
+	})
+
+	t.Run("ignores DROP TABLE inside SQL block comments", func(t *testing.T) {
+		fsys := fstest.MapFS{
+			"00001_create_notes.sql": &fstest.MapFile{
+				Data: []byte("-- +goose Up\n/* Never run DROP TABLE directly */\nCREATE TABLE notes (id INT);\n"),
+			},
+		}
+		require.NoError(t, database.ValidateMigrations(fsys))
+	})
+
 	t.Run("allows two-phase Deprecate-before-Drop with valid earlier deprecation version", func(t *testing.T) {
 		fsys := fstest.MapFS{
 			"00001_create_legacy.sql": &fstest.MapFile{

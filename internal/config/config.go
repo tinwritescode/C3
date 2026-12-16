@@ -3,7 +3,6 @@
 package config
 
 import (
-	"errors"
 	"fmt"
 	"time"
 
@@ -14,6 +13,9 @@ import (
 // DefaultJWTSecret is a local-development fallback secret.
 // Production startup rejects this value so weak defaults never reach prod.
 const DefaultJWTSecret = "dev-only-change-me-in-production-32bytes"
+
+// MinProductionJWTSecretBytes enforces RFC 7518 §3.2 (HS256 requires at least 256 bits / 32 bytes).
+const MinProductionJWTSecretBytes = 32
 
 // Config holds all runtime settings for the HTTP service, JWT auth, and PostgreSQL pool.
 type Config struct {
@@ -44,7 +46,7 @@ type Config struct {
 	DatabaseURL       string        `env:"DATABASE_URL" envDefault:"postgres://postgres:postgres@localhost:5432/c3?sslmode=disable"`
 	DBAutoMigrate     bool          `env:"DB_AUTO_MIGRATE" envDefault:"true"`
 	DBMaxConns        int32         `env:"DB_MAX_CONNS" envDefault:"20"`
-	DBMinConns        int32         `env:"DB_MIN_CONNS" envDefault:"2"`
+	DBMinConns        int32         `env:"DB_MIN_CONNS" envDefault:"0"`
 	DBMaxConnLifetime time.Duration `env:"DB_MAX_CONN_LIFETIME" envDefault:"1h"`
 	DBMaxConnIdleTime time.Duration `env:"DB_MAX_CONN_IDLE_TIME" envDefault:"30m"`
 	DBConnectTimeout  time.Duration `env:"DB_CONNECT_TIMEOUT" envDefault:"10s"`
@@ -60,8 +62,8 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, fmt.Errorf("parse config from env: %w", err)
 	}
-	if cfg.IsProduction() && (cfg.JWTSecret == "" || cfg.JWTSecret == DefaultJWTSecret) {
-		return Config{}, errors.New("JWT_SECRET must be set to a strong secret in production")
+	if cfg.IsProduction() && (cfg.JWTSecret == "" || cfg.JWTSecret == DefaultJWTSecret || len(cfg.JWTSecret) < MinProductionJWTSecretBytes) {
+		return Config{}, fmt.Errorf("JWT_SECRET must be set to a strong secret of at least %d bytes in production", MinProductionJWTSecretBytes)
 	}
 	return cfg, nil
 }

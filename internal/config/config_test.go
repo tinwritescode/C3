@@ -46,6 +46,15 @@ func TestLoadRejectsDefaultJWTSecretInProduction(t *testing.T) {
 	assert.Contains(t, err.Error(), "JWT_SECRET")
 }
 
+func TestLoadRejectsShortJWTSecretInProduction(t *testing.T) {
+	t.Setenv("APP_ENV", "production")
+	t.Setenv("JWT_SECRET", "too-short-for-hs256")
+
+	_, err := config.Load()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "32 bytes")
+}
+
 func TestListenAddrHonorsRailwayPort(t *testing.T) {
 	cfg := config.Config{Addr: ":8080", Port: "3456"}
 	assert.Equal(t, ":3456", cfg.ListenAddr())
