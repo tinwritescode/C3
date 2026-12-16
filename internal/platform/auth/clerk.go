@@ -11,6 +11,13 @@ import (
 	"github.com/clerk/clerk-sdk-go/v2"
 	clerkhttp "github.com/clerk/clerk-sdk-go/v2/http"
 	"github.com/clerk/clerk-sdk-go/v2/jwks"
+	"golang.org/x/time/rate"
+)
+
+const (
+	defaultJWKSHTTPTimeout     = 10 * time.Second
+	defaultJWKSRefreshInterval = 10 * time.Second
+	defaultJWKSRefreshBurst    = 2
 )
 
 // ClerkConfig configures Clerk session JWT verification via github.com/clerk/clerk-sdk-go/v2.
@@ -21,17 +28,15 @@ type ClerkConfig struct {
 	JWTKey            string
 	AuthorizedParties []string
 	ProxyURL          string
-	Leeway            time.Duration
 
 	// Optional overrides for tests or custom Clerk Backend API endpoints.
 	BackendURL string
 	HTTPClient *http.Client
-	Clock      clerk.Clock
 }
 
 // ClerkVerifier validates Clerk session JWTs using Clerk's official Go SDK v2
 // (including its built-in 1-hour JWKS cache, key rotation refresh, issuer checks,
-// and optional authorized-party validation).
+// session-scope enforcement, and optional authorized-party validation).
 type ClerkVerifier struct {
 	mw func(http.Handler) http.Handler
 }
@@ -39,7 +44,7 @@ type ClerkVerifier struct {
 // NewClerkVerifier constructs a validated ClerkVerifier.
 func NewClerkVerifier(cfg ClerkConfig) (*ClerkVerifier, error) {
 	secretKey := strings.TrimSpace(cfg.SecretKey)
-	jwtKey := strings.TrimSpace(cfg.JWTKey)
+	jwtKey := strings.TrimSpace(strings.ReplaceAll(cfg.JWTKey, `\n`, "\n"))
 	if secretKey == "" && jwtKey == "" {
 		return nil, errors.New("clerk auth requires CLERK_SECRET_KEY or CLERK_JWT_KEY")
 	}
@@ -47,23 +52,28 @@ func NewClerkVerifier(cfg ClerkConfig) (*ClerkVerifier, error) {
 	var opts []clerkhttp.AuthorizationOption
 
 	if jwtKey != "" {
-		// Validate the static PEM key immediately at startup instead of failing on first request.
-		jwkOpt := clerkhttp.JSONWebKey(jwtKey)
-		if err := jwkOpt(&clerkhttp.AuthorizationParams{}); err != nil {
+		// Parse and validate the static PEM key once at startup so requests reuse the parsed JWK
+		// with zero per-request ASN.1 / PEM parsing overhead.
+		parsed := &clerkhttp.AuthorizationParams{}
+		if err := clerkhttp.JSONWebKey(jwtKey)(parsed); err != nil {
 			return nil, fmt.Errorf("invalid CLERK_JWT_KEY: %w", err)
 		}
-		opts = append(opts, jwkOpt)
+		if parsed.JWK == nil {
+			return nil, errors.New("invalid CLERK_JWT_KEY: empty key")
+		}
+		staticJWK := parsed.JWK
+		opts = append(opts, func(params *clerkhttp.AuthorizationParams) error {
+			params.JWK = staticJWK
+			return nil
+		})
 	} else {
+		httpClient := buildRateLimitedJWKSClient(cfg.HTTPClient)
 		backendCfg := &clerk.BackendConfig{
-			Key: clerk.String(secretKey),
+			Key:        clerk.String(secretKey),
+			HTTPClient: httpClient,
 		}
 		if u := strings.TrimSpace(cfg.BackendURL); u != "" {
 			backendCfg.URL = clerk.String(u)
-		}
-		if cfg.HTTPClient != nil {
-			backendCfg.HTTPClient = cfg.HTTPClient
-		} else {
-			backendCfg.HTTPClient = &http.Client{Timeout: 10 * time.Second}
 		}
 		jwksClient := jwks.NewClient(&clerk.ClientConfig{BackendConfig: *backendCfg})
 		opts = append(opts, clerkhttp.JWKSClient(jwksClient))
@@ -76,22 +86,17 @@ func NewClerkVerifier(cfg ClerkConfig) (*ClerkVerifier, error) {
 				allowed[p] = struct{}{}
 			}
 		}
-		if len(allowed) > 0 {
-			opts = append(opts, clerkhttp.AuthorizedParty(func(azp string) bool {
-				_, ok := allowed[azp]
-				return ok
-			}))
+		if len(allowed) == 0 {
+			return nil, errors.New("CLERK_AUTHORIZED_PARTIES must contain at least one non-empty origin when set")
 		}
+		opts = append(opts, clerkhttp.AuthorizedParty(func(azp string) bool {
+			_, ok := allowed[azp]
+			return ok
+		}))
 	}
 
 	if proxyURL := strings.TrimSpace(cfg.ProxyURL); proxyURL != "" {
 		opts = append(opts, clerkhttp.ProxyURL(proxyURL))
-	}
-	if cfg.Leeway > 0 {
-		opts = append(opts, clerkhttp.Leeway(cfg.Leeway))
-	}
-	if cfg.Clock != nil {
-		opts = append(opts, clerkhttp.Clock(cfg.Clock))
 	}
 
 	return &ClerkVerifier{
@@ -99,7 +104,7 @@ func NewClerkVerifier(cfg ClerkConfig) (*ClerkVerifier, error) {
 	}, nil
 }
 
-// Verify implements Verifier by validating a Clerk Bearer JWT and mapping the verified
+// Verify implements Verifier by validating a Clerk session Bearer JWT and mapping the verified
 // Clerk SessionClaims to C3's transport-agnostic Principal.
 func (v *ClerkVerifier) Verify(ctx context.Context, rawToken string) (Principal, error) {
 	if strings.TrimSpace(rawToken) == "" {
@@ -120,19 +125,54 @@ func (v *ClerkVerifier) Verify(ctx context.Context, rawToken string) (Principal,
 		claims, ok = clerk.SessionClaimsFromContext(r.Context())
 	})).ServeHTTP(&discardResponseWriter{header: make(http.Header)}, req)
 
-	if !ok || claims == nil || claims.Subject == "" {
+	// Require a real, expiring Clerk session token (sid + exp + sub) so custom non-session
+	// JWT templates signed by the same key cannot be replayed against C3 endpoints.
+	if !ok || claims == nil || claims.Subject == "" || claims.SessionID == "" || claims.Expiry == nil {
 		return Principal{}, errors.New("invalid clerk bearer token")
 	}
 
 	role := claims.ActiveOrganizationRole
 	if role == "" {
-		role = "member"
+		role = DefaultRole
 	}
 
 	return Principal{
 		UserID: claims.Subject,
 		Role:   role,
 	}, nil
+}
+
+// buildRateLimitedJWKSClient clones or creates an HTTP client whose transport rate-limits
+// outbound JWKS refreshes. This prevents unauthenticated requests with random unknown "kid"
+// headers from hammering Clerk's Backend API quota while still allowing normal key rotation.
+func buildRateLimitedJWKSClient(base *http.Client) *http.Client {
+	var cloned http.Client
+	if base != nil {
+		cloned = *base
+	} else {
+		cloned.Timeout = defaultJWKSHTTPTimeout
+	}
+	baseTransport := cloned.Transport
+	if baseTransport == nil {
+		baseTransport = http.DefaultTransport
+	}
+	cloned.Transport = &rateLimitedRoundTripper{
+		base:    baseTransport,
+		limiter: rate.NewLimiter(rate.Every(defaultJWKSRefreshInterval), defaultJWKSRefreshBurst),
+	}
+	return &cloned
+}
+
+type rateLimitedRoundTripper struct {
+	base    http.RoundTripper
+	limiter *rate.Limiter
+}
+
+func (rt *rateLimitedRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if !rt.limiter.Allow() {
+		return nil, errors.New("jwks refresh rate limit exceeded")
+	}
+	return rt.base.RoundTrip(req)
 }
 
 type discardResponseWriter struct {

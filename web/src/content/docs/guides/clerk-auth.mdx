@@ -60,11 +60,11 @@ note.Handler  ──►  note.Service  ──►  note.PostgresRepository
        ```
      </TabItem>
      <TabItem label="Networkless PEM Key Mode (Zero Cold-Start Fetch)">
-       Copy the **JWKS Public Key** from **Clerk Dashboard → API Keys → Show JWT public key**:
+       Copy the **JWKS Public Key** from **Clerk Dashboard → API Keys → Show JWT public key** (Clerk's Go SDK accepts either the compact single-line base64 key without PEM headers or full PEM — safe for Railway/Docker single-line env vars):
 
        ```dotenv
        AUTH_PROVIDER=clerk
-       CLERK_JWT_KEY="-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqh...\n-----END PUBLIC KEY-----"
+       CLERK_JWT_KEY=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA...
        CLERK_AUTHORIZED_PARTIES=https://app.tinwritescode.xyz
        ```
      </TabItem>
@@ -129,8 +129,11 @@ const res = await fetch('https://c3-api.tinwritescode.xyz/api/v1/notes', {
 ## 4. Security Checklist Built Into `ClerkVerifier`
 
 - **Algorithm & Signature Pinning:** Enforced by `clerk-sdk-go/v2` (`alg` header must match the JWK's `alg` and key type).
-- **Issuer Validation:** Rejects non-Clerk issuers (`https://clerk.*` / `*.clerk.accounts.*`, or your explicit `CLERK_PROXY_URL`).
-- **Authorized Party (`azp`) Allowlist:** When `CLERK_AUTHORIZED_PARTIES` is set, tokens missing `azp` or issued for any unlisted origin are rejected with `401 Unauthorized`.
+- **Session Scope Enforcement:** Requires non-empty `sub`, `sid` (Clerk session ID), and `exp` so custom non-session JWT templates signed by the same key cannot be replayed against C3 endpoints.
+- **JWKS Abuse Protection:** `ClerkVerifier` caches JWKS via Clerk SDK's 1-hour cache and rate-limits outbound JWKS refreshes (`1` refresh / `10s`, burst `2`) so unauthenticated random-`kid` sprays cannot exhaust Clerk's Backend API quota.
+- **Issuer Validation:** Clerk SDK validates Clerk issuers (`https://clerk.*` / `*.clerk.accounts.*`, or exact match against `CLERK_PROXY_URL` when configured).
+- **Authorized Party (`azp`) Allowlist:** When `CLERK_AUTHORIZED_PARTIES` is set, tokens missing `azp` or issued for any unlisted origin are rejected with `401 Unauthorized` (and blank-only allowlists fail fast at startup).
+- **Role Mapping:** Personal Clerk sessions map to `"member"`; active Clerk Organization sessions map to Clerk's `org_role` (e.g., `"org:admin"` or `"org:member"`).
 - **Fail-Fast Startup:** `config.Load()` refuses to boot if `AUTH_PROVIDER=clerk` is missing both `CLERK_SECRET_KEY` and `CLERK_JWT_KEY`, or if `AUTH_PROVIDER` is unrecognized.
 - **RFC 6750 + RFC 9457 Errors:** Failed verifications return `401 Unauthorized` with `WWW-Authenticate: Bearer realm="c3-api"` and `application/problem+json`.
 

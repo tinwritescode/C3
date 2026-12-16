@@ -46,16 +46,24 @@ func New(cfg config.Config, log *zap.Logger) *Server {
 	e.HideBanner = true
 	e.HidePort = true
 	if cfg.TrustProxyHeaders {
-		// Trust X-Forwarded-For from reverse proxies (e.g., Railway edge) so clients
-		// do not share one IP rate-limit bucket behind the proxy.
+		// Trust X-Forwarded-For / X-Forwarded-Proto from reverse proxies (e.g., Railway edge,
+		// which may connect over RFC 6598 100.64.0.0/10 CGNAT addresses) so rate-limit buckets
+		// and HTTPS HSTS headers work accurately behind the proxy.
+		_, anyIPv4, _ := net.ParseCIDR("0.0.0.0/0")
+		_, anyIPv6, _ := net.ParseCIDR("::/0")
 		e.IPExtractor = echo.ExtractIPFromXFFHeader()
+		e.SchemeExtractor = echo.ExtractSchemeFromHeaders(
+			echo.TrustIPRange(anyIPv4),
+			echo.TrustIPRange(anyIPv6),
+		)
 	} else {
 		e.IPExtractor = echo.ExtractIPDirect()
+		e.SchemeExtractor = echo.ExtractSchemeDirect()
 	}
 	e.HTTPErrorHandler = NewErrorHandler(log)
 
 	// Cross-cutting concerns wired once via Echo's well-maintained middleware.
-	// Log URIPath (never raw query string) so OIDC ?code=&state= never leak into logs.
+	// Log URIPath (never raw query string) so sensitive query parameters never leak into logs.
 	e.Use(echomw.RequestID())
 	e.Use(echomw.RequestLoggerWithConfig(echomw.RequestLoggerConfig{
 		LogURIPath:   true,

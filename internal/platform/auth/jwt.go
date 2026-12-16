@@ -18,6 +18,9 @@ import (
 // components.securitySchemes and referenced by protected operations (DRY).
 const BearerSchemeName = "bearerAuth"
 
+// DefaultRole is assigned when a verified token carries no explicit role claim.
+const DefaultRole = "member"
+
 // Principal represents the authenticated caller extracted from a verified JWT.
 // Handlers read it from standard context.Context without importing echo, jwt, or Clerk SDKs.
 type Principal struct {
@@ -83,7 +86,7 @@ func (m *TokenManager) Issue(userID, role string) (string, int64, error) {
 		return "", 0, errors.New("user id must not be empty")
 	}
 	if role == "" {
-		role = "member"
+		role = DefaultRole
 	}
 
 	now := m.now()
@@ -138,7 +141,7 @@ func (m *TokenManager) Verify(_ context.Context, rawToken string) (Principal, er
 	}
 	role := claims.Role
 	if role == "" {
-		role = "member"
+		role = DefaultRole
 	}
 	return Principal{
 		UserID: claims.Subject,

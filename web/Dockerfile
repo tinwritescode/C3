@@ -7,6 +7,8 @@ RUN npm install -g pnpm@12
 COPY package.json pnpm-lock.yaml ./
 RUN pnpm install --frozen-lockfile
 COPY . ./
+ARG PUBLIC_SITE_URL=https://c3.tinwritescode.xyz
+ENV PUBLIC_SITE_URL=${PUBLIC_SITE_URL}
 ARG PUBLIC_API_URL=http://localhost:8080
 ENV PUBLIC_API_URL=${PUBLIC_API_URL}
 RUN pnpm run build

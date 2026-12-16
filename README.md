@@ -157,17 +157,21 @@ pnpm --dir web install
 make docs          # Serves interactive docs at http://localhost:4321
 ```
 
-### 2. Try the Live API in 30 Seconds
+### 2. Try the API in 30 Seconds
 
 You can explore interactively at [**c3-api.tinwritescode.xyz/docs**](https://c3-api.tinwritescode.xyz/docs) or via `curl`:
 
 ```bash
+# In production (AUTH_PROVIDER=clerk): export a Clerk session JWT from your frontend (`await getToken()`)
+# or Clerk Dashboard -> Sessions -> Create test token:
 BASE="https://c3-api.tinwritescode.xyz"
+TOKEN="<YOUR_CLERK_SESSION_JWT>"
 
-# 1. Authenticate (JWT Bearer token)
-TOKEN=$(curl -fsS -X POST "$BASE/api/v1/auth/token" \
-  -H "Content-Type: application/json" \
-  -d '{"username":"demo","password":"demo1234"}' | jq -r .access_token)
+# Or in local dev (AUTH_PROVIDER=local, AUTH_DEMO_ENABLED=true):
+# BASE="http://localhost:8080"
+# TOKEN=$(curl -fsS -X POST "$BASE/api/v1/auth/token" \
+#   -H "Content-Type: application/json" \
+#   -d '{"username":"demo","password":"demo1234"}' | jq -r .access_token)
 
 # 2. Idempotent POST (retry with the same key replays the exact response & sets Idempotency-Replayed: true)
 curl -i -X POST "$BASE/api/v1/notes" \
