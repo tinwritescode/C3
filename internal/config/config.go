@@ -35,12 +35,40 @@ type Config struct {
 	AuthRateLimitBurst int           `env:"AUTH_RATE_LIMIT_BURST" envDefault:"5"`
 	IdempotencyTTL     time.Duration `env:"IDEMPOTENCY_TTL" envDefault:"24h"`
 
-	// JWT authentication settings (echo-jwt/v4 + golang-jwt/jwt/v5).
-	JWTSecret        string        `env:"JWT_SECRET" envDefault:"dev-only-change-me-in-production-32bytes"`
-	JWTIssuer        string        `env:"JWT_ISSUER" envDefault:"c3-api"`
-	JWTTTL           time.Duration `env:"JWT_TTL" envDefault:"1h"`
-	AuthDemoUsername string        `env:"AUTH_DEMO_USERNAME" envDefault:"demo"`
-	AuthDemoPassword string        `env:"AUTH_DEMO_PASSWORD" envDefault:"demo1234"`
+	// JWT & authentication settings (echo-jwt/v4 + golang-jwt/jwt/v5 + OIDC + Passwordless).
+	JWTSecret               string        `env:"JWT_SECRET" envDefault:"dev-only-change-me-in-production-32bytes"`
+	JWTIssuer               string        `env:"JWT_ISSUER" envDefault:"c3-api"`
+	JWTTTL                  time.Duration `env:"JWT_TTL" envDefault:"1h"`
+	RefreshTokenTTL         time.Duration `env:"REFRESH_TOKEN_TTL" envDefault:"720h"`
+	PasswordlessTTL         time.Duration `env:"PASSWORDLESS_TTL" envDefault:"10m"`
+	PasswordlessMaxAttempts int32         `env:"PASSWORDLESS_MAX_ATTEMPTS" envDefault:"5"`
+	PublicBaseURL           string        `env:"PUBLIC_BASE_URL" envDefault:"http://localhost:8080"`
+	AuthDemoEnabled         bool          `env:"AUTH_DEMO_ENABLED" envDefault:"true"`
+	AuthDemoUsername        string        `env:"AUTH_DEMO_USERNAME" envDefault:"demo"`
+	AuthDemoPassword        string        `env:"AUTH_DEMO_PASSWORD" envDefault:"demo1234"`
+
+	// OpenID Connect (OIDC Core 1.0 + OAuth 2.1 PKCE S256) settings.
+	// Leave client ID/secret empty until credentials are provisioned; C3 boots cleanly
+	// and automatically enables each provider as soon as its credentials are configured.
+	OIDCStateTTL               time.Duration `env:"OIDC_STATE_TTL" envDefault:"10m"`
+	OIDCAllowedRedirectOrigins []string      `env:"OIDC_ALLOWED_REDIRECT_ORIGINS" envSeparator:","`
+	OIDCGoogleClientID         string        `env:"OIDC_GOOGLE_CLIENT_ID"`
+	OIDCGoogleClientSecret     string        `env:"OIDC_GOOGLE_CLIENT_SECRET"`
+	OIDCGoogleRedirectURL      string        `env:"OIDC_GOOGLE_REDIRECT_URL"`
+	OIDCCustomName             string        `env:"OIDC_CUSTOM_NAME"`
+	OIDCCustomIssuerURL        string        `env:"OIDC_CUSTOM_ISSUER_URL"`
+	OIDCCustomClientID         string        `env:"OIDC_CUSTOM_CLIENT_ID"`
+	OIDCCustomClientSecret     string        `env:"OIDC_CUSTOM_CLIENT_SECRET"`
+	OIDCCustomRedirectURL      string        `env:"OIDC_CUSTOM_REDIRECT_URL"`
+
+	// Pluggable transactional email settings for Passwordless OTP / Magic Link delivery.
+	MailerProvider string `env:"MAILER_PROVIDER" envDefault:"log"`
+	MailerFrom     string `env:"MAILER_FROM" envDefault:"C3 Auth <no-reply@c3.local>"`
+	ResendAPIKey   string `env:"RESEND_API_KEY"`
+	SMTPHost       string `env:"SMTP_HOST"`
+	SMTPPort       int    `env:"SMTP_PORT" envDefault:"587"`
+	SMTPUsername   string `env:"SMTP_USERNAME"`
+	SMTPPassword   string `env:"SMTP_PASSWORD"`
 
 	// PostgreSQL & startup migration settings.
 	DatabaseURL       string        `env:"DATABASE_URL" envDefault:"postgres://postgres:postgres@localhost:5432/c3?sslmode=disable"`

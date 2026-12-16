@@ -107,10 +107,14 @@ func New(cfg config.Config, log *zap.Logger) *Server {
 		}))
 	}
 
-	// Stricter rate limit dedicated to credential login endpoint (/api/v1/auth/token).
+	// Stricter IP-scoped rate limit dedicated to credential, OTP, OIDC, and refresh endpoints.
 	if cfg.AuthRateLimitRPS > 0 {
 		e.Use(NewRateLimiter(cfg.AuthRateLimitRPS, cfg.AuthRateLimitBurst, func(c echo.Context) bool {
-			return c.Request().URL.Path != "/api/v1/auth/token"
+			p := c.Request().URL.Path
+			return p != "/api/v1/auth/token" &&
+				p != "/api/v1/auth/refresh" &&
+				!strings.HasPrefix(p, "/api/v1/auth/passwordless/") &&
+				!strings.HasPrefix(p, "/api/v1/auth/oidc/")
 		}))
 	}
 
