@@ -73,7 +73,9 @@ func (s *PostgresStore) Claim(ctx context.Context, rec Record) (ClaimResult, err
 
 		var headers map[string]string
 		if len(existing.ResponseHeaders) > 0 {
-			_ = json.Unmarshal(existing.ResponseHeaders, &headers)
+			if err := json.Unmarshal(existing.ResponseHeaders, &headers); err != nil {
+				return ClaimResult{}, fmt.Errorf("unmarshal idempotency headers: %w", err)
+			}
 		}
 
 		return ClaimResult{

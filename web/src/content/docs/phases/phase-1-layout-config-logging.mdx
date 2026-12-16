@@ -53,9 +53,9 @@ import { Steps, Aside, Badge } from '@astrojs/starlight/components';
        if err != nil {
            return Config{}, fmt.Errorf("parse config from env: %w", err)
        }
-       // Refuse to boot in production with the local dev secret!
-       if cfg.IsProduction() && (cfg.JWTSecret == "" || cfg.JWTSecret == DefaultJWTSecret) {
-           return Config{}, errors.New("JWT_SECRET must be set to a strong secret in production")
+       // Refuse to boot in production with the local dev or short (<32B HS256) secret!
+       if cfg.IsProduction() && (cfg.JWTSecret == "" || cfg.JWTSecret == DefaultJWTSecret || len(cfg.JWTSecret) < MinProductionJWTSecretBytes) {
+           return Config{}, fmt.Errorf("JWT_SECRET must be set to a strong secret of at least %d bytes in production", MinProductionJWTSecretBytes)
        }
        return cfg, nil
    }

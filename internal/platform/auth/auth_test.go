@@ -66,6 +66,19 @@ func TestTokenManagerIssueAndParse(t *testing.T) {
 	require.NoError(t, err)
 	_, err = tm.Parse(expiredRaw)
 	require.Error(t, err)
+
+	// Reject token missing the exp claim (jwt.WithExpirationRequired).
+	noExpToken := jwt.NewWithClaims(jwt.SigningMethodHS256, auth.Claims{
+		Role: "member",
+		RegisteredClaims: jwt.RegisteredClaims{
+			Issuer:  "c3-test",
+			Subject: "alice",
+		},
+	})
+	noExpRaw, err := noExpToken.SignedString([]byte("test-secret-32-bytes-minimum-key"))
+	require.NoError(t, err)
+	_, err = tm.Parse(noExpRaw)
+	require.Error(t, err)
 }
 
 func TestBearerAuthHTTPFlowAndOpenAPIScheme(t *testing.T) {

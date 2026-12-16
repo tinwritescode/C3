@@ -21,7 +21,7 @@ import { Steps, Aside, Badge } from '@astrojs/starlight/components';
 | `sql/queries.sql` | SQL Queries | Pure PostgreSQL SQL |
 | `notesql/*.go` | Generated `sqlc` Code (DO NOT EDIT) | `pgx/v5` + `google/uuid` |
 | `postgres_repository.go` | Persistence Adapter | `pgx/v5` + `notesql` + `google/uuid` + `platform/pagination` |
-| `handler.go` | HTTP Transport Adapter | `huma/v2` + `httpserver` + `platform/auth` + `platform/pagination` + `zap` |
+| `handler.go` | HTTP Transport Adapter | `huma/v2` + `google/uuid` + `httpserver` + `platform/auth` + `platform/pagination` + `zap` |
 
 ---
 
